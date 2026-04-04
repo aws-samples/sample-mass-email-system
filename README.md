@@ -6,8 +6,10 @@ A sample serverless mass email solution built on AWS. Upload a CSV of recipients
 
 ## 🏗️ Architecture
 
+### Frontend
 ![Frontend Architecture](frontend_arch.png)
 
+### Backend
 ![Backend Architecture](backend_arch.png)
 
 | Component | Services |
@@ -140,8 +142,10 @@ After deployment, the script prints the frontend URL.
 
 Sign up with an email matching your `--allowed-email-domain`, verify via the Cognito email code, and you're in.
 
+### Template Creation
 ![Template Creation](template_creation.png)
 
+### Email Campaign
 ![Email Campaign](campaign.png)
 
 ## 📡 API Endpoints
