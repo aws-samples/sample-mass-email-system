@@ -4,6 +4,74 @@ A sample serverless mass email solution built on AWS. Upload a CSV of recipients
 
 **Note: This is a sample solution and is not intended for production deployment.**
 
+## 📑 Table of Contents
+
+- [Features](#-features)
+- [Project Structure](#-project-structure)
+- [Architecture](#️-architecture)
+- [Prerequisites](#-prerequisites)
+- [Deploy](#-deploy)
+- [Updating the Web UI](#-updating-the-web-ui)
+- [Destroy](#️-destroy)
+- [Accessing the App](#️-accessing-the-app)
+- [API Endpoints](#-api-endpoints)
+- [Scaling](#-scaling)
+- [Security](#-security)
+- [Tear Down](#-tear-down)
+- [Troubleshooting](#-troubleshooting)
+- [Contributing](#-contributing)
+- [License](#-license)
+
+## ✨ Features
+
+- Mass email campaigns to millions of recipients via batched SQS/SES sending
+- Step Functions orchestration with configurable batch sizes and rate limits
+- Rich HTML email template editor with embedded image support
+- File attachments (up to 10MB per file, 25MB total per email)
+- CSV recipient list upload with presigned S3 URLs
+- SES contact list and topic-based subscription management
+- Individual email sending with template support
+- Real-time campaign tracking via DynamoDB
+- React web UI with Cloudscape Design System
+- Cognito authentication with domain-restricted sign-up
+- CI/CD pipeline (CodePipeline + CodeBuild) triggered by S3 upload
+- Full KMS encryption at rest, TLS in transit
+- WAF protection with rate limiting on API Gateway
+- Least-privilege IAM policies across all resources
+- Commercial AWS and GovCloud region support
+- 6 independent CloudFormation stacks for modular deployment
+
+## 📂 Project Structure
+
+```
+├── Infrastructure/
+│   ├── CloudFormation/
+│   │   ├── apigateway.yaml      # API Gateway frontend hosting (GovCloud)
+│   │   ├── cicd.yaml            # CodePipeline + CodeBuild
+│   │   ├── cloudfront.yaml      # CloudFront distribution (commercial)
+│   │   ├── cognito.yaml         # Cognito user pool
+│   │   ├── cors-update.yaml     # S3 CORS configuration
+│   │   ├── email-stack.yaml     # Lambda, SQS, SES, Step Functions, DynamoDB
+│   │   └── foundation.yaml      # KMS keys, S3 buckets
+│   ├── deploy-email-system.sh   # Deployment script
+│   ├── destroy-email-system.sh  # Teardown script
+│   └── example-deploy.sh        # Example deployment configuration
+├── WebApp/
+│   ├── src/
+│   │   ├── App.jsx              # Main app with Cognito auth
+│   │   ├── AppLayout.jsx        # Cloudscape layout and navigation
+│   │   ├── EmailContent.jsx     # Individual email composer
+│   │   ├── ManageRecipients.jsx # Recipient list management
+│   │   ├── ManageTemplates.jsx  # Template CRUD
+│   │   ├── MassEmail.jsx        # Campaign launcher
+│   │   ├── QuillEditor.jsx      # Rich text editor
+│   │   └── SafeHtml.jsx         # Sanitized HTML renderer
+│   ├── index.html
+│   ├── package.json
+│   └── vite.config.js
+└── README.md
+```
+
 ## 🏗️ Architecture
 
 ### Frontend
@@ -46,6 +114,11 @@ aws ses verify-email-identity --email-address sender@yourdomain.com
 ```
 
 ## 🚀 Deploy
+
+```bash
+git clone https://github.com/aws-samples/sample-mass-email-system.git
+cd sample-mass-email-system
+```
 
 The system deploys 6 independent CloudFormation stacks in order:
 
