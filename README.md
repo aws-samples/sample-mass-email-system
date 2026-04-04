@@ -1,17 +1,195 @@
-## My Project
+# 📧 Serverless Mass Email System
 
-TODO: Fill this README out!
+A sample serverless mass email solution built on AWS. Upload a CSV of recipients, pick an SES template, and launch a campaign that delivers to potentially millions of email inboxes using Step Functions to orchestrate batched sending through SQS and SES. Includes a React web UI for managing templates, recipient lists, and campaigns — with Cognito auth, file attachments, embedded image support, and real-time campaign tracking via DynamoDB. Deploys as 6 independent CloudFormation stacks with full KMS encryption, WAF protection, and least privileged IAM policies and roles. Works in both commercial AWS and GovCloud regions.
 
-Be sure to:
+**Note: This is a sample solution and is not intended for production deployment.**
 
-* Change the title in this README
-* Edit your repository description on GitHub
+## 🏗️ Architecture
 
-## Security
+![Frontend Architecture](frontend_arch.png)
 
-See [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications) for more information.
+![Backend Architecture](backend_arch.png)
 
-## License
+| Component | Services |
+|-----------|----------|
+| Frontend | React + Vite, hosted via S3 + API Gateway (GovCloud) or CloudFront |
+| Auth | Amazon Cognito |
+| API | API Gateway + Lambda |
+| Orchestration | Step Functions + SQS |
+| Email | Amazon SES |
+| Storage | S3 (batches, recipients, attachments), DynamoDB (tracking) |
+| Security | KMS encryption, WAF, least privileged IAM |
 
-This library is licensed under the MIT-0 License. See the LICENSE file.
+## 📋 Prerequisites
 
+- **AWS Account** with appropriate permissions (CloudFormation, S3, Lambda, etc.)
+- **Bash shell with AWS CLI** installed and configured with credentials (AWS CloudShell recommended)
+- **SES** configured with verified sender email addresses and contact list created
+- **SES** production access (for sending to large numbers of recipients)
+- **Node.js 22+** and npm
+
+### SES Setup
+
+```bash
+# Create contact list
+aws sesv2 create-contact-list --contact-list-name email-system-contacts
+
+# Add a topic (optional)
+aws sesv2 update-contact-list \
+  --contact-list-name "email-system-contacts" \
+  --topics '[{"TopicName":"Newsletter","DisplayName":"Newsletter","Description":"Monthly newsletter","DefaultSubscriptionStatus":"OPT_IN"}]'
+
+# Verify sender email
+aws ses verify-email-identity --email-address sender@yourdomain.com
+```
+
+## 🚀 Deploy
+
+The system deploys 6 independent CloudFormation stacks in order:
+
+1. **foundation** — KMS keys, S3 access logs bucket, React code bucket
+2. **cognito** — User pool + app client
+3. **email** — Lambda, SQS, SES, API Gateway, Step Functions, DynamoDB
+4. **cicd** — CodePipeline + CodeBuild (builds and deploys React app)
+5. **apigateway** (GovCloud) or **cloudfront** (commercial) — Frontend hosting
+6. **cors** — Custom resource to set S3 CORS with the frontend origin
+
+### Quick Start
+
+```bash
+# Copy and edit the example script
+cp Infrastructure/example-deploy.sh Infrastructure/my-deploy.sh
+vim Infrastructure/my-deploy.sh
+
+# Run it
+cd Infrastructure
+./my-deploy.sh
+```
+
+### Direct Deploy
+
+```bash
+cd Infrastructure
+./deploy-email-system.sh \
+  --stack-name email-system \
+  --allowed-email-domain yourdomain.com
+```
+
+### Parameters
+
+| Parameter | Required | Default | Description |
+|-----------|----------|---------|-------------|
+| `--stack-name` | ✅ | — | Base name for all stacks (≤12 chars) |
+| `--allowed-email-domain` | ✅ | — | Email domain for Cognito sign-up |
+| `--batch-size` | | `1000` | Recipients per batch file |
+| `--email-rate-limit` | | `50` | Max emails per second |
+| `--api-gateway-stage` | | `prod` | API Gateway stage name |
+| `--api-gateway-endpoint-type` | | `REGIONAL` | `REGIONAL` or `PRIVATE` |
+| `--contact-list-name` | | `email-system-contacts` | SES contact list name |
+
+The script auto-detects GovCloud regions and adjusts accordingly.
+
+## 🔄 Updating the Web UI
+
+The CI/CD pipeline triggers automatically when a new `reactapplication.zip` is uploaded to the code bucket. After making changes to the `WebApp/` source:
+
+```bash
+# Package the app
+cd WebApp
+zip -r ../reactapplication.zip public src package.json package-lock.json index.html vite.config.js
+cd ..
+
+# Get the code bucket name (replace with your stack name)
+CODE_BUCKET=$(aws cloudformation describe-stacks \
+  --stack-name <stack-name>-foundation \
+  --query "Stacks[0].Outputs[?OutputKey=='ReactCodeBucket'].OutputValue" \
+  --output text)
+
+# Upload to trigger the pipeline
+aws s3 cp reactapplication.zip "s3://$CODE_BUCKET/"
+```
+
+EventBridge detects the S3 upload and kicks off CodePipeline → CodeBuild automatically. CodeBuild installs dependencies, runs `vite build`, and syncs the output to the UI hosting bucket. You can monitor progress in the CodePipeline console.
+
+## 🗑️ Destroy
+
+```bash
+# Interactive (prompts for confirmation)
+cd Infrastructure
+./destroy-email-system.sh --stack-name email-system
+
+# Non-interactive
+./destroy-email-system.sh --stack-name email-system --yes
+```
+
+This empties all S3 buckets (including versioned objects), deletes all 6 stacks in reverse order, and cleans up auto-created CloudWatch log groups.
+
+You can also use the deploy script's built-in rollback (skips bucket emptying):
+
+```bash
+cd Infrastructure
+./deploy-email-system.sh --stack-name email-system --rollback
+```
+
+## 🖥️ Accessing the App
+
+After deployment, the script prints the frontend URL.
+
+- **GovCloud**: `https://<api-id>.execute-api.<region>.amazonaws.com/v1/email/index.html`
+- **Commercial**: `https://<cloudfront-domain>/`
+
+Sign up with an email matching your `--allowed-email-domain`, verify via the Cognito email code, and you're in.
+
+![Template Creation](template_creation.png)
+
+![Email Campaign](campaign.png)
+
+## 📡 API Endpoints
+
+All endpoints require a Cognito JWT token via `Authorization: Bearer <token>`.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/templates` | List email templates |
+| POST | `/templates` | Create template |
+| GET | `/templates/{name}` | Get template |
+| DELETE | `/templates/{name}` | Delete template |
+| GET | `/groups` | List recipient groups |
+| GET | `/verified-emails` | List verified sender emails |
+| POST | `/campaigns` | Launch email campaign |
+| POST | `/send-email` | Send individual email |
+
+## ⚡ Scaling
+
+| Setting | Default | Notes |
+|---------|---------|-------|
+| Batch size | 1,000 | Increase to 2-5K for large campaigns |
+| Email rate | 50/sec | Match to your SES sending quota |
+| Lambda concurrency | 50 | Adjust per function as needed |
+| Attachment limit | 10MB per file, 25MB total | SES limit |
+
+Check your SES quota:
+```bash
+aws sesv2 get-account
+```
+
+## 🔒 Security
+
+- All data encrypted at rest (KMS) and in transit (TLS)
+- S3 buckets: versioning, public access blocked, access logging, SSL-only policies
+- API Gateway: Cognito authorizer, WAF with rate limiting
+- Lambda: least-privilege IAM, reserved concurrency, dead letter queues
+- DynamoDB: KMS encryption, TTL for automatic cleanup
+- Deterministic bucket naming (hashed account ID) prevents orphaned resources
+
+## 🐛 Troubleshooting
+
+**Deploy fails on email-stack (template too large)**: The deploy script automatically uploads large templates to S3. Make sure the foundation stack deployed successfully first.
+
+**CodeBuild fails with Node.js version error**: The buildspec uses Node 22. Ensure `cicd.yaml` has `runtime-versions: nodejs: 22` in the install phase.
+
+**KMS AccessDeniedException in Lambda**: Check that the Lambda execution role has `kms:Decrypt` on both the Lambda KMS key and the DynamoDB KMS key.
+
+**S3 CORS errors in browser**: The CORS stack (step 6) sets the allowed origin automatically. If you redeployed the frontend stack, redeploy the CORS stack too.
+
+**Sticky template loading**: Clear browser cache. API Gateway caching has been removed from the templates.

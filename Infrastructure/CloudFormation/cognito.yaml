@@ -1,0 +1,139 @@
+AWSTemplateFormatVersion: 2010-09-09
+Parameters:
+  AllowedEmailDomain:
+    Type: String
+  LambdaKMSKeyArn:
+    Type: String
+    Description: ARN of the KMS key for Lambda environment variable encryption
+  CloudWatchLogsKMSKeyArn:
+    Type: String
+    Description: ARN of the KMS key for CloudWatch Logs encryption
+
+Resources:
+  PreSignUpLambdaDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${AWS::StackName}-presignup-dlq
+      KmsMasterKeyId: !Ref LambdaKMSKeyArn
+      MessageRetentionPeriod: 1209600  # 14 days
+
+  PreSignUpLambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-PreSignUp
+      RetentionInDays: 14
+      KmsKeyId: !Ref CloudWatchLogsKMSKeyArn
+
+  PreSignUpRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: 2012-10-17
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns: 
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DLQPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                Resource: !GetAtt PreSignUpLambdaDeadLetterQueue.Arn
+
+  PreSignUpLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      ReservedConcurrentExecutions: 1
+      Environment:
+        Variables:
+          AllowedDomain: !Ref AllowedEmailDomain
+      Handler: index.lambda_handler
+      Role: !GetAtt PreSignUpRole.Arn
+      Runtime: python3.13
+      Timeout: 60
+      KmsKeyArn: !Ref LambdaKMSKeyArn
+      DeadLetterConfig:
+        TargetArn: !GetAtt PreSignUpLambdaDeadLetterQueue.Arn
+      Code:
+        ZipFile: |
+          import os
+          def lambda_handler(event, context):
+            try:
+              # It sets the user pool autoConfirmUser flag after validating the email domain
+              event['response']['autoConfirmUser'] = False
+          
+              print(event)
+              
+              # Validate event structure
+              if 'request' not in event or 'userAttributes' not in event['request']:
+                raise Exception("Invalid event structure: missing request or userAttributes")
+              
+              # Get email with validation
+              email = event['request']['userAttributes'].get('email')
+              if not email:
+                raise Exception("Email attribute is missing")
+              
+              # Validate email format and split
+              if '@' not in email:
+                raise Exception("Invalid email format: missing @ symbol")
+              
+              address = email.split('@')
+              if len(address) != 2 or not address[1]:
+                raise Exception("Invalid email format: malformed domain")
+              
+              print(f"email address is {address}")
+          
+              # Validate domain
+              allowed_domain = os.environ.get("AllowedDomain")
+              if not allowed_domain:
+                raise Exception("AllowedDomain environment variable not set")
+              
+              if address[1].lower() != allowed_domain.lower():
+                raise Exception("Not an allowed email domain.")
+                
+              return event
+              
+            except Exception as e:
+              print(f"Error in PreSignUp Lambda: {str(e)}")
+              raise e
+            
+  CognitoInvokeLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref PreSignUpLambda
+      Principal: cognito-idp.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !GetAtt CognitoUserPool.Arn
+
+  CognitoUserPool:
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Type: AWS::Cognito::UserPool
+    Properties:
+      AutoVerifiedAttributes: 
+        - email
+      UsernameAttributes:
+        - email
+      LambdaConfig:
+        PreSignUp: !GetAtt PreSignUpLambda.Arn
+
+  CognitoUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub "${AWS::StackName}-appclient"
+      UserPoolId: !Ref CognitoUserPool
+      SupportedIdentityProviders:
+        - COGNITO
+
+Outputs:
+  CognitoUserPoolId:
+    Value: !Ref CognitoUserPool
+  CognitoUserPoolClientId:
+    Value: !Ref CognitoUserPoolClient
