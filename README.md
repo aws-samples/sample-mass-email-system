@@ -167,7 +167,7 @@ All endpoints require a Cognito JWT token via `Authorization: Bearer <token>`.
 
 | Setting | Default | Notes |
 |---------|---------|-------|
-| Batch size | 1,000 | Increase to 2-5K for large campaigns |
+| Batch size | 1,000 | Increase to 10,000-100,000 for large campaigns |
 | Email rate | 50/sec | Match to your SES sending quota |
 | Lambda concurrency | 50 | Adjust per function as needed |
 | Attachment limit | 10MB per file, 25MB total | SES limit |

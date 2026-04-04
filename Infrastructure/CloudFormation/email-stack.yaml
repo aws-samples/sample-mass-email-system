@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: 'Email Blast System for millions of recipients using Lambda, Step Functions, SQS, and SES'
+Description: 'Mass Email System for millions of recipients using Lambda, Step Functions, SQS, and SES'
 
 Parameters:    
   BatchSize:

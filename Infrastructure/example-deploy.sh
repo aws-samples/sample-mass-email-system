@@ -1,10 +1,10 @@
 #!/bin/bash
 
-# Example deployment script for SES Email Blast System
+# Example deployment script for SES Mass Email System
 # Update the values below with your actual AWS resources
 
 # Required parameters - UPDATE THESE VALUES
-STACK_NAME="ses-blaster"
+STACK_NAME="email-system"
 ALLOWED_EMAIL_DOMAIN="example.com"
 
 # Optional parameters - customize as needed
@@ -14,7 +14,7 @@ API_GATEWAY_STAGE="prod"
 API_GATEWAY_ENDPOINT_TYPE="REGIONAL"  # Options: REGIONAL, PRIVATE
 CONTACT_LIST_NAME="email-system-contacts"  # SES Contact List for subscription management
 
-echo "Deploying SES Email Blast System with the following configuration:"
+echo "Deploying SES Mass Email System with the following configuration:"
 echo "  Stack Name Prefix: $STACK_NAME"
 echo "  Allowed Email Domain: $ALLOWED_EMAIL_DOMAIN"
 echo "  Batch Size: $BATCH_SIZE"

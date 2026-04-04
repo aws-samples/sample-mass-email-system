@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: 'Foundation Stack - KMS keys, logging buckets, and code bucket for SES Email Blast System'
+Description: 'Foundation Stack - KMS keys, logging buckets, and code bucket for SES Mass Email System'
 
 Parameters:
   UniqueSuffix:

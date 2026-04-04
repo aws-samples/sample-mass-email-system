@@ -207,7 +207,7 @@ fi
 
 echo ""
 echo "=========================================="
-echo "SES Email Blast System - DESTROY"
+echo "SES Mass Email System - DESTROY"
 echo "=========================================="
 echo "Region:       $REGION"
 echo "Stack Prefix: $STACK_NAME"

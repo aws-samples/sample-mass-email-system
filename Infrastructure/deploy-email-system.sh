@@ -259,7 +259,7 @@ fi
 
 echo ""
 echo "=========================================="
-echo "SES Email Blast System Deployment"
+echo "SES Mass Email System Deployment"
 echo "=========================================="
 echo "Region: $REGION"
 echo "GovCloud: $IS_GOVCLOUD"
