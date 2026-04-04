@@ -12,7 +12,6 @@ A sample serverless mass email solution built on AWS. Upload a CSV of recipients
 - [📋 Prerequisites](#-prerequisites)
 - [🚀 Deploy](#-deploy)
 - [🔄 Updating the Web UI](#-updating-the-web-ui)
-- [🗑️ Destroy](#️-destroy)
 - [🖥️ Accessing the App](#️-accessing-the-app)
 - [📡 API Endpoints](#-api-endpoints)
 - [⚡ Scaling](#-scaling)
@@ -185,26 +184,6 @@ aws s3 cp reactapplication.zip "s3://$CODE_BUCKET/"
 ```
 
 EventBridge detects the S3 upload and kicks off CodePipeline → CodeBuild automatically. CodeBuild installs dependencies, runs `vite build`, and syncs the output to the UI hosting bucket. You can monitor progress in the CodePipeline console.
-
-## 🗑️ Destroy
-
-```bash
-# Interactive (prompts for confirmation)
-cd Infrastructure
-./destroy-email-system.sh --stack-name email-system
-
-# Non-interactive
-./destroy-email-system.sh --stack-name email-system --yes
-```
-
-This empties all S3 buckets (including versioned objects), deletes all 6 stacks in reverse order, and cleans up auto-created CloudWatch log groups.
-
-You can also use the deploy script's built-in rollback (skips bucket emptying):
-
-```bash
-cd Infrastructure
-./deploy-email-system.sh --stack-name email-system --rollback
-```
 
 ## 🖥️ Accessing the App
 
