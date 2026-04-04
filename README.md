@@ -186,6 +186,21 @@ aws sesv2 get-account
 - DynamoDB: KMS encryption, TTL for automatic cleanup
 - Deterministic bucket naming (hashed account ID) prevents orphaned resources
 
+## 🧹 Tear Down
+
+Use the [`destroy-email-system.sh`](Infrastructure/destroy-email-system.sh) script to cleanly remove all resources. It automatically empties all S3 buckets (including versioned objects and delete markers), deletes stacks in the correct dependency order, retries failed deletions up to 3 times, and cleans up orphaned CloudWatch log groups.
+
+```bash
+# Interactive (prompts for confirmation)
+cd Infrastructure
+./destroy-email-system.sh --stack-name <your-stack-name>
+
+# Non-interactive
+./destroy-email-system.sh --stack-name <your-stack-name> --yes
+```
+
+Do not delete stacks manually in the CloudFormation console — S3 buckets with versioning enabled will cause stack deletion to fail.
+
 ## 🐛 Troubleshooting
 
 **Deploy fails on email-stack (template too large)**: The deploy script automatically uploads large templates to S3. Make sure the foundation stack deployed successfully first.
@@ -197,3 +212,10 @@ aws sesv2 get-account
 **S3 CORS errors in browser**: The CORS stack (step 6) sets the allowed origin automatically. If you redeployed the frontend stack, redeploy the CORS stack too.
 
 **Sticky template loading**: Clear browser cache. API Gateway caching has been removed from the templates.
+
+## 🤝 Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+
+## 📄 License
+This library is licensed under the MIT-0 License. See the [LICENSE](LICENSE) file.
