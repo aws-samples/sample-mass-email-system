@@ -6,21 +6,21 @@ A sample serverless mass email solution built on AWS. Upload a CSV of recipients
 
 ## 📑 Table of Contents
 
-- [Features](#-features)
-- [Project Structure](#-project-structure)
-- [Architecture](#️-architecture)
-- [Prerequisites](#-prerequisites)
-- [Deploy](#-deploy)
-- [Updating the Web UI](#-updating-the-web-ui)
-- [Destroy](#️-destroy)
-- [Accessing the App](#️-accessing-the-app)
-- [API Endpoints](#-api-endpoints)
-- [Scaling](#-scaling)
-- [Security](#-security)
-- [Tear Down](#-tear-down)
-- [Troubleshooting](#-troubleshooting)
-- [Contributing](#-contributing)
-- [License](#-license)
+- [✨ Features](#-features)
+- [📂 Project Structure](#-project-structure)
+- [🏗️ Architecture](#️-architecture)
+- [📋 Prerequisites](#-prerequisites)
+- [🚀 Deploy](#-deploy)
+- [🔄 Updating the Web UI](#-updating-the-web-ui)
+- [🗑️ Destroy](#️-destroy)
+- [🖥️ Accessing the App](#️-accessing-the-app)
+- [📡 API Endpoints](#-api-endpoints)
+- [⚡ Scaling](#-scaling)
+- [🔒 Security](#-security)
+- [🧹 Tear Down](#-tear-down)
+- [🐛 Troubleshooting](#-troubleshooting)
+- [🤝 Contributing](#-contributing)
+- [📄 License](#-license)
 
 ## ✨ Features
 
