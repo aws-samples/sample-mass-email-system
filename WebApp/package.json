@@ -1,0 +1,26 @@
+{
+  "name": "ses-email-blast-webapp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@aws-amplify/ui-react": "^6.15.2",
+    "@cloudscape-design/components": "^3.0.1266",
+    "@cloudscape-design/global-styles": "^1.0.56",
+    "aws-amplify": "^6.16.3",
+    "dompurify": "^3.3.3",
+    "quill": "^2.0.3",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^6.0.1",
+    "vite": "^8.0.3"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "audit": "npm audit --audit-level=moderate"
+  }
+}

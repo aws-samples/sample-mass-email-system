@@ -1,0 +1,11 @@
+/* Custom styles for CloudScape integration */
+
+.max-width-centered {
+  max-width: 1600px;
+  margin: 0 auto;
+  padding: 0 2rem;
+}
+
+.text-center {
+  text-align: center;
+}
