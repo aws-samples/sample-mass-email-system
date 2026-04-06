@@ -79,6 +79,33 @@ A sample serverless mass email solution built on AWS. Upload a CSV of recipients
 ### Backend
 ![Backend Architecture](backend_arch.png)
 
+### Campaign Workflow
+```mermaid
+flowchart LR
+    A[React UI] -->|POST /campaigns| B[API Gateway]
+    B --> C[Campaign Initiator Lambda]
+    C -->|Start Execution| D[Step Functions]
+
+    subgraph Step Functions
+        D --> E[Setup Campaign Resources]
+        E --> F[Extract Data & Create Batches]
+        F --> G[Process Batches - Map State]
+        G -->|Per Batch| H[Batch Processor Lambda]
+        H -->|Send Messages| I[SQS Queue]
+        G --> J[Wait 60s]
+        J --> K{All Batches Complete?}
+        K -->|No| J
+        K -->|Yes| L[Campaign Complete]
+    end
+
+    I -->|Trigger| M[Email Sender Lambda]
+    M --> N[Amazon SES]
+    N -->|Deliver| O[📬 Recipients]
+
+    H -->|Start Monitor| P[Batch Monitor State Machine]
+    P -->|Check Status| Q[DynamoDB Tracking]
+```
+
 | Component | Services |
 |-----------|----------|
 | Frontend | React + Vite, hosted via S3 + API Gateway (GovCloud) or CloudFront |
