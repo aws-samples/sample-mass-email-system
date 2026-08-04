@@ -17,6 +17,18 @@ Parameters:
 Resources:
   CloudFrontAccessLogsBucket:
     Type: AWS::S3::Bucket
+    Metadata:
+      Comment: >-
+        This bucket is the access log destination for CloudFrontLogsBucket.
+        Enabling access logging on a log destination bucket makes log writes
+        generate further log records, so it is omitted by design.
+      checkov:
+        skip:
+          - id: CKV_AWS_18
+            comment: Log destination bucket; self-logging would recurse.
+      guard:
+        SuppressedRules:
+          - S3_BUCKET_LOGGING_ENABLED
     Properties:
       BucketName: !Sub '${AWS::StackName}-cf-access-logs-${UniqueSuffix}'
       OwnershipControls:
@@ -157,6 +169,20 @@ Resources:
 
   CloudFrontDistribution:
     Type: "AWS::CloudFront::Distribution"
+    Metadata:
+      Comment: >-
+        This distribution serves the default *.cloudfront.net domain, so
+        CloudFront pins the viewer security policy to TLSv1 and MinimumProtocolVersion
+        has no effect. Raising the TLS floor requires Aliases plus a custom ACM or
+        IAM certificate, which is out of scope for this sample. All current browsers
+        negotiate TLS 1.2 or 1.3 regardless.
+      checkov:
+        skip:
+          - id: CKV_AWS_174
+            comment: Default CloudFront certificate; TLS floor is not configurable without a custom domain.
+      guard:
+        SuppressedRules:
+          - CLOUDFRONT_CUSTOM_SSL_CERTIFICATE
     Properties:
       DistributionConfig: 
         Origins: 

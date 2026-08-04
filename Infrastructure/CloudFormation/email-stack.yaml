@@ -38,12 +38,6 @@ Parameters:
     Description: SES Topic name for subscription management (use NONE to disable)
     Default: "NONE"
     
-  UniqueSuffix:
-    Type: String
-    Description: 'Deterministic hash suffix for S3 bucket names (avoids exposing AWS account ID)'
-    AllowedPattern: '[a-f0-9]{8}'
-    ConstraintDescription: 'Must be an 8-character lowercase hex string'
-
   LambdaKMSKeyArn:
     Type: String
     Description: ARN of the KMS key for Lambda environment variable encryption
@@ -52,13 +46,57 @@ Parameters:
     Type: String
     Description: ARN of the KMS key for CloudWatch Logs encryption
 
+  SESConfigurationSetName:
+    Type: String
+    Description: SES Configuration Set name for event tracking (leave empty to disable)
+    Default: ""
+
+  TokenGeneratorFunctionArn:
+    Type: String
+    Description: ARN of the Please-Reply Token Generator Lambda for tokenized Reply-To addresses (leave empty to disable)
+    Default: ""
+
+  InsightsRuntimeArn:
+    Type: String
+    Description: ARN of the SES Insights AgentCore Runtime for AI sending analytics (leave empty to disable)
+    Default: ""
+
   AllowedOrigin:
     Type: String
     Description: 'Allowed CORS origin for API responses (set to frontend URL after frontend stack deploys)'
     Default: 'NONE'
-    
+
+  UniqueSuffix:
+    Type: String
+    Description: 'Deterministic hash suffix for S3 bucket names (avoids exposing AWS account ID)'
+    AllowedPattern: '[a-f0-9]{8}'
+    ConstraintDescription: 'Must be an 8-character lowercase hex string'
+    Default: '00000000'
+
+  LogLevel:
+    Type: String
+    Description: 'Python logging level for all Lambda functions. Defaults to WARN to limit log volume; raise to INFO or DEBUG for troubleshooting.'
+    AllowedValues:
+      - DEBUG
+      - INFO
+      - WARNING
+      - WARN
+      - ERROR
+      - CRITICAL
+    Default: 'WARN'
+
+  TrackingDataRetentionDays:
+    Type: Number
+    Description: 'Days to retain per-campaign recipient and batch tracking items before DynamoDB TTL removes them. Campaign summaries in the campaign registry are kept indefinitely and are unaffected by this value. Set to 0 to disable expiry entirely.'
+    MinValue: 0
+    MaxValue: 3650
+    Default: 400
+
 Conditions:
   HasTopic: !Not [!Equals [!Ref TopicName, "NONE"]]
+  HasConfigSet: !Not [!Equals [!Ref SESConfigurationSetName, ""]]
+  HasTokenGenerator: !Not [!Equals [!Ref TokenGeneratorFunctionArn, ""]]
+  HasInsightsRuntime: !Not [!Equals [!Ref InsightsRuntimeArn, ""]]
     
 Resources:
 
@@ -75,6 +113,7 @@ Resources:
             Action:
               - dynamodb:GetItem
               - dynamodb:UpdateItem
+            # Dynamic campaign-specific table names require wildcard pattern
             Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/*email-*-tracking*
             Condition:
               StringEquals:
@@ -101,7 +140,9 @@ Resources:
             Action:
               - kms:Decrypt
               - kms:DescribeKey
-            Resource: !Ref LambdaKMSKeyArn
+            Resource:
+              - !Ref LambdaKMSKeyArn
+              - !GetAtt DynamoDBKMSKey.Arn
 
   CampaignSetupDynamoDBPolicy:
     Type: AWS::IAM::ManagedPolicy
@@ -119,6 +160,7 @@ Resources:
               - dynamodb:DescribeTable
               - dynamodb:UpdateTimeToLive
               - dynamodb:TagResource
+            # Dynamic campaign-specific table names require wildcard pattern
             Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/*email-*-tracking*
             Condition:
               StringEquals:
@@ -154,6 +196,53 @@ Resources:
               - kms:GenerateDataKey
               - kms:CreateGrant
             Resource: !GetAtt DynamoDBKMSKey.Arn
+
+  # Writes are scoped to this deployment's own registry table.
+  CampaignRegistryWritePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Allows recording campaign summaries in this stack's campaign registry
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - dynamodb:PutItem
+              - dynamodb:UpdateItem
+              - dynamodb:GetItem
+            Resource: !GetAtt CampaignRegistry.Arn
+
+  # Reads span registries from earlier deployments so campaign history survives a
+  # redeployment under a new stack name, hence the wildcard.
+  CampaignRegistryReadPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Allows reading campaign registries from this and previous deployments
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - dynamodb:Scan
+              - dynamodb:GetItem
+              - dynamodb:DescribeTable
+            Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/email-campaign-registry-*
+
+  # Renaming a campaign writes only the DisplayName attribute, but the campaign may live
+  # in a registry created by an earlier deployment, hence the same wildcard the read
+  # policy above uses. UpdateItem is granted without PutItem or DeleteItem so this role
+  # can amend a campaign row but never replace or remove one.
+  CampaignRegistryNameWritePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Allows updating the user-supplied name on campaigns in any registry
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - dynamodb:UpdateItem
+            Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/email-campaign-registry-*
 
   LambdaExecutionPolicy:
     Type: AWS::IAM::ManagedPolicy
@@ -197,6 +286,7 @@ Resources:
             Action:
               - dynamodb:Scan
               - dynamodb:GetItem
+            # Recipient list tables are dynamically named with recipients- prefix
             Resource: 
               - !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/recipients-*
               - !GetAtt RecipientTablesRegistry.Arn
@@ -221,6 +311,7 @@ Resources:
               - logs:CreateLogGroup
               - logs:CreateLogStream
               - logs:PutLogEvents
+            # Lambda log group names are dynamic based on nested stack name
             Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/*
 
   LambdaSESPolicy:
@@ -233,11 +324,13 @@ Resources:
             Action:
               - ses:ListEmailTemplates
               - ses:ListEmailIdentities
+            # SES List* actions do not support resource-level permissions
             Resource: '*'
           - Effect: Allow
             Action:
               - ses:GetEmailTemplate
               - ses:CreateEmailTemplate
+              - ses:UpdateEmailTemplate
               - ses:DeleteEmailTemplate
               - ses:SendTemplatedEmail
               - ses:SendRawEmail
@@ -300,6 +393,7 @@ Resources:
               - dynamodb:UpdateItem
               - dynamodb:Query
               - dynamodb:Scan
+            # Dynamic campaign-specific table names require wildcard pattern
             Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/*email-*-tracking*
             Condition:
               StringEquals:
@@ -442,6 +536,7 @@ Resources:
         - !Ref CampaignSetupDynamoDBPolicy
         - !Ref CampaignSetupDLQPolicy
         - !Ref CampaignSetupKMSPolicy
+        - !Ref CampaignRegistryWritePolicy
 
   LambdaExecutionRole:
     Type: AWS::IAM::Role
@@ -497,6 +592,22 @@ Resources:
         - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
         - !Ref LambdaSESPolicy
 
+  # Attach Token Generator invoke policy to LambdaSESRole when integration is enabled
+  TokenGeneratorPolicyAttachment:
+    Type: AWS::IAM::Policy
+    Condition: HasTokenGenerator
+    Properties:
+      PolicyName: !Sub ${AWS::StackName}-TokenGeneratorInvokePolicy
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - lambda:InvokeFunction
+            Resource: !Ref TokenGeneratorFunctionArn
+      Roles:
+        - !Ref LambdaSESRole
+
   LambdaLoggingPolicy:
     Type: AWS::IAM::Policy
     Properties:
@@ -505,6 +616,7 @@ Resources:
         Version: '2012-10-17'
         Statement:
           - Effect: Allow
+            # CloudWatch Logs CreateLogGroup does not support resource-level permissions
             Action: logs:CreateLogGroup
             Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:*
           - Effect: Allow
@@ -527,6 +639,19 @@ Resources:
     Properties:
       Description: KMS key for DynamoDB table encryption
       EnableKeyRotation: true
+      # Note on the wildcards below, which security scanners commonly flag:
+      #
+      # A key policy is attached to exactly one key, so 'Resource: *' here means
+      # THIS key. It is not account-wide, and there is no narrower value to use -
+      # referencing the key's own ARN from inside its KeyPolicy is a CloudFormation
+      # circular dependency.
+      #
+      # 'arn:...:root' is the account principal, not the root user. It grants no
+      # principal any access on its own; it is what permits IAM policies in this
+      # account to govern the key at all. Removing or narrowing this statement makes
+      # every IAM grant on this key ineffective, which would break DynamoDB access
+      # for all Lambdas in this stack, and risks leaving the key unmanageable.
+      # See https://docs.aws.amazon.com/kms/latest/developerguide/key-policy-default.html
       KeyPolicy:
         Version: '2012-10-17'
         Statement:
@@ -536,6 +661,9 @@ Resources:
               AWS: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:root
             Action: 'kms:*'
             Resource: '*'
+          # Lets DynamoDB encrypt and decrypt table data with this key on behalf of
+          # callers that IAM already authorises. Actions are the minimum set DynamoDB
+          # needs for SSE-KMS; 'Resource: *' again means this key only.
           - Sid: Allow DynamoDB Service
             Effect: Allow
             Principal:
@@ -559,6 +687,18 @@ Resources:
   ###############################
   AccessLogsBucket:
     Type: AWS::S3::Bucket
+    Metadata:
+      Comment: >-
+        This bucket is itself the S3 server access log destination for the other
+        buckets in this stack. Enabling access logging on a log destination bucket
+        makes log writes generate further log records, so it is omitted by design.
+      checkov:
+        skip:
+          - id: CKV_AWS_18
+            comment: Log destination bucket; self-logging would recurse.
+      guard:
+        SuppressedRules:
+          - S3_BUCKET_LOGGING_ENABLED
     Properties:
       BucketName: !Sub '${AWS::StackName}-access-logs-${UniqueSuffix}'
       OwnershipControls:
@@ -590,6 +730,11 @@ Resources:
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
+          # Security control, not an access grant. This is the AWS-recommended way to
+          # require TLS on a bucket, and is what the s3-bucket-ssl-requests-only check
+          # looks for. 'Principal: *' with 'Effect: Deny' denies only the caller making
+          # a non-TLS request; it cannot be used to deny access to anyone else, so there
+          # is no denial-of-service path here. Removing it would weaken the bucket.
           - Sid: DenyNonSSLRequests
             Effect: Deny
             Principal: '*'
@@ -637,6 +782,11 @@ Resources:
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
+          # Security control, not an access grant. This is the AWS-recommended way to
+          # require TLS on a bucket, and is what the s3-bucket-ssl-requests-only check
+          # looks for. 'Principal: *' with 'Effect: Deny' denies only the caller making
+          # a non-TLS request; it cannot be used to deny access to anyone else, so there
+          # is no denial-of-service path here. Removing it would weaken the bucket.
           - Sid: DenyNonSSLRequests
             Effect: Deny
             Principal: '*'
@@ -689,6 +839,11 @@ Resources:
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
+          # Security control, not an access grant. This is the AWS-recommended way to
+          # require TLS on a bucket, and is what the s3-bucket-ssl-requests-only check
+          # looks for. 'Principal: *' with 'Effect: Deny' denies only the caller making
+          # a non-TLS request; it cannot be used to deny access to anyone else, so there
+          # is no denial-of-service path here. Removing it would weaken the bucket.
           - Sid: DenyNonSSLRequests
             Effect: Deny
             Principal: '*'
@@ -772,6 +927,11 @@ Resources:
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
+          # Security control, not an access grant. This is the AWS-recommended way to
+          # require TLS on a bucket, and is what the s3-bucket-ssl-requests-only check
+          # looks for. 'Principal: *' with 'Effect: Deny' denies only the caller making
+          # a non-TLS request; it cannot be used to deny access to anyone else, so there
+          # is no denial-of-service path here. Removing it would weaken the bucket.
           - Sid: DenyNonSSLRequests
             Effect: Deny
             Principal: '*'
@@ -790,6 +950,11 @@ Resources:
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
+          # Security control, not an access grant. This is the AWS-recommended way to
+          # require TLS on a bucket, and is what the s3-bucket-ssl-requests-only check
+          # looks for. 'Principal: *' with 'Effect: Deny' denies only the caller making
+          # a non-TLS request; it cannot be used to deny access to anyone else, so there
+          # is no denial-of-service path here. Removing it would weaken the bucket.
           - Sid: DenyNonSSLRequests
             Effect: Deny
             Principal: '*'
@@ -883,16 +1048,20 @@ Resources:
               template_name = body.get('templateName', 'default-template')
               group_id = body.get('groupId')
               recipient_csv_key = body.get('recipientListFile')
-              sender_email = body.get('senderEmail', 'notifications@yourcompany.com')
-              sender_name = body.get('senderName', 'Your Company Name')
+              sender_email = body.get('senderEmail', 'notifications@example.com')
+              sender_name = body.get('senderName', 'AnyCompany')
               attachments = body.get('attachments', [])
               topic_name = body.get('topicName')
+              # Optional human-readable label for the campaign. Deliberately kept separate
+              # from campaign_name, which is a slug that the campaign id is derived from -
+              # a free-text name here must never change the generated campaign id.
+              display_name = str(body.get('displayName') or '').strip()
 
               # --- Input validation ---
-              cors_origin = os.environ.get('ALLOWED_ORIGIN', 'NONE')
+              CORS_ORIGIN = os.environ.get('ALLOWED_ORIGIN', 'NONE')
               err_headers = {
                   'Content-Type': 'application/json',
-                  'Access-Control-Allow-Origin': cors_origin,
+                  'Access-Control-Allow-Origin': CORS_ORIGIN,
               }
 
               # campaign_name / template_name: alphanumeric, hyphens, underscores only (max 128 chars)
@@ -919,6 +1088,13 @@ Resources:
               if topic_name and not safe_name_re.match(topic_name):
                   return {'statusCode': 400, 'headers': err_headers,
                           'body': json.dumps({'error': 'Invalid topicName.'})}
+
+              # display_name: optional free text. Looser than campaign_name because it is
+              # only ever stored and displayed, never used to build ids, table names or S3
+              # keys. Control characters are still rejected (max 200 chars).
+              if len(display_name) > 200 or re.search(r'[\x00-\x1f\x7f]', display_name):
+                  return {'statusCode': 400, 'headers': err_headers,
+                          'body': json.dumps({'error': 'Invalid campaign name. Max 200 characters, no control characters.'})}
 
               # Validate attachment filenames: no path separators, no null bytes
               if attachments:
@@ -1004,6 +1180,7 @@ Resources:
               
               step_input = {
                   'campaignName': campaign_name,
+                  'displayName': display_name,
                   'templateName': template_name,
                   'groupId': group_id,
                   'recipientListFile': recipient_csv_key,
@@ -1029,11 +1206,12 @@ Resources:
                   'statusCode': 200,
                   'headers': {
                       'Content-Type': 'application/json',
-                      'Access-Control-Allow-Origin': os.environ.get('ALLOWED_ORIGIN', 'NONE'),
+                      'Access-Control-Allow-Origin': CORS_ORIGIN,
                   },
                   'body': json.dumps({
                       'message': 'Campaign initiated successfully',
                       'campaignId': campaign_run_id,
+                      'displayName': display_name,
                       'executionArn': response['executionArn'],
                       'startDate': response['startDate'].isoformat(),
                       'attachmentsUploaded': len(attachment_keys),
@@ -1045,7 +1223,7 @@ Resources:
       MemorySize: 128
       Environment:
         Variables:
-          STEP_FUNCTION_ARN: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:${AWS::StackName}-EmailCampaignProcessor-StateMachine
+          STEP_FUNCTION_ARN: !GetAtt CampaignInitiatorStateMachine.Arn
           ATTACHMENTS_BUCKET: !Ref EmailAttachmentsBucket
           ALLOWED_ORIGIN: !Ref AllowedOrigin
       KmsKeyArn: !Ref LambdaKMSKeyArn
@@ -1067,16 +1245,21 @@ Resources:
           import logging
           import uuid
           import time
-          from datetime import datetime, timedelta
+          from datetime import datetime, timedelta, timezone
 
           logger = logging.getLogger()
-          logger.setLevel(logging.INFO)
+          logger.setLevel(getattr(logging, os.environ.get('LOG_LEVEL', 'WARN').upper(), logging.WARNING))
 
           def lambda_handler(event, context):
               """
               Creates campaign-specific DynamoDB tables for tracking recipients and batches
               """
-              logger.info(f"Setting up campaign resources with event: {json.dumps(event)}")
+              # Log identifying fields only. The event carries the sender's address,
+              # so the whole payload is never written to CloudWatch Logs.
+              logger.info(
+                  f"Setting up campaign resources: campaignName={event.get('campaignName')} "
+                  f"campaignId={event.get('campaignId')} templateName={event.get('templateName')}"
+              )
               
               # Generate unique campaign ID or use provided one
               campaign_name = event.get('campaignName', 'default-campaign')
@@ -1093,9 +1276,20 @@ Resources:
               recipient_table_name = f"email-recipient-tracking-{campaign_id}"
               batch_table_name = f"email-batch-tracking-{campaign_id}"
               
-              # Get maximum TTL for the tables (default: 30 days)
-              ttl_days = event.get('ttlDays', 30)
-              expiration_timestamp = int((datetime.now() + timedelta(days=ttl_days)).timestamp())
+              # Retention for the tracking items in these tables. The stack parameter supplies
+              # the default; an explicit ttlDays on the event still wins so an individual
+              # campaign can override it. 0 disables expiry entirely.
+              try:
+                  default_ttl_days = int(os.environ.get('TRACKING_RETENTION_DAYS', '400'))
+              except ValueError:
+                  default_ttl_days = 400
+              ttl_days = int(event.get('ttlDays', default_ttl_days))
+              if ttl_days > 0:
+                  expiration_timestamp = int((datetime.now() + timedelta(days=ttl_days)).timestamp())
+                  expiration_tag = str(expiration_timestamp)
+              else:
+                  expiration_timestamp = 0
+                  expiration_tag = 'never'
               
               # Create DynamoDB client
               dynamodb = boto3.client('dynamodb')
@@ -1130,7 +1324,7 @@ Resources:
                           },
                           {
                               'Key': 'ExpirationTime',
-                              'Value': str(expiration_timestamp)
+                              'Value': expiration_tag
                           },
                           {
                               'Key': 'AutoDelete',
@@ -1172,7 +1366,7 @@ Resources:
                           },
                           {
                               'Key': 'ExpirationTime',
-                              'Value': str(expiration_timestamp)
+                              'Value': expiration_tag
                           },
                           {
                               'Key': 'AutoDelete',
@@ -1224,26 +1418,37 @@ Resources:
                       wait_time += wait_interval
                       time.sleep(wait_interval)
                   
-                  # Enable TTL for the tables
-                  if recipient_table_active:
-                      dynamodb.update_time_to_live(
-                          TableName=recipient_table_name,
-                          TimeToLiveSpecification={
-                              'Enabled': True,
-                              'AttributeName': 'ExpirationTime'
-                          }
-                      )
-                      logger.info(f"Enabled TTL for {recipient_table_name}")
-                  
-                  if batch_table_active:
-                      dynamodb.update_time_to_live(
-                          TableName=batch_table_name,
-                          TimeToLiveSpecification={
-                              'Enabled': True,
-                              'AttributeName': 'ExpirationTime'
-                          }
-                      )
-                      logger.info(f"Enabled TTL for {batch_table_name}")
+                  # Enable TTL for the tables. Skipped when retention is disabled so the
+                  # tracking data is kept indefinitely.
+                  if ttl_days > 0:
+                      if recipient_table_active:
+                          dynamodb.update_time_to_live(
+                              TableName=recipient_table_name,
+                              TimeToLiveSpecification={
+                                  'Enabled': True,
+                                  'AttributeName': 'ExpirationTime'
+                              }
+                          )
+                          logger.info(f"Enabled TTL for {recipient_table_name} ({ttl_days} days)")
+                      
+                      if batch_table_active:
+                          dynamodb.update_time_to_live(
+                              TableName=batch_table_name,
+                              TimeToLiveSpecification={
+                                  'Enabled': True,
+                                  'AttributeName': 'ExpirationTime'
+                              }
+                          )
+                          logger.info(f"Enabled TTL for {batch_table_name} ({ttl_days} days)")
+                  else:
+                      logger.info('Tracking data retention disabled; TTL not enabled')
+
+                  # Record the campaign in the durable registry. This is the only lasting
+                  # record of campaign metadata: Step Functions discards execution history
+                  # after 90 days, and a redeployment under a new stack name starts with an
+                  # empty history. Best effort on purpose - a registry problem must never
+                  # stop a campaign from sending.
+                  _register_campaign(event, campaign_id, recipient_table_name, batch_table_name, ttl_days)
                   
                   # Return the campaign information
                   return {
@@ -1278,12 +1483,57 @@ Resources:
                       
                   # Re-raise the exception for Step Functions error handling
                   raise
+
+          def _register_campaign(event, campaign_id, recipient_table_name, batch_table_name, ttl_days):
+              """Record the campaign's durable summary in the campaign registry.
+
+              Deliberately swallows every error: the registry improves reporting, so a
+              failure here must never prevent a campaign from sending.
+
+              StartTime is generated here as a timezone-aware UTC value rather than reused
+              from the caller's 'initiatedAt', because the campaign list orders campaigns by
+              comparing these strings and mixed UTC offsets would sort incorrectly. The
+              caller's value is preserved separately as InitiatedAt.
+              """
+              registry_table = os.environ.get('CAMPAIGN_REGISTRY_TABLE')
+              if not registry_table:
+                  logger.warning('CAMPAIGN_REGISTRY_TABLE is not set; skipping registry write')
+                  return
+
+              try:
+                  attachments = event.get('attachments') or []
+                  boto3.resource('dynamodb').Table(registry_table).put_item(Item={
+                      'CampaignId': campaign_id,
+                      'CampaignName': event.get('campaignName') or campaign_id,
+                      # Optional user-supplied label, stored alongside - never instead of -
+                      # the campaign id. Empty when the sender did not name the campaign,
+                      # and editable afterwards from the campaign monitor.
+                      'DisplayName': str(event.get('displayName') or '').strip(),
+                      'TemplateName': event.get('templateName') or '',
+                      'SenderEmail': event.get('senderEmail') or '',
+                      'SenderName': event.get('senderName') or '',
+                      'RecipientListFile': event.get('recipientListFile') or '',
+                      'TopicName': event.get('topicName') or '',
+                      'AttachmentCount': len(attachments),
+                      'Status': 'RUNNING',
+                      'StartTime': datetime.now(timezone.utc).isoformat(),
+                      'InitiatedAt': event.get('initiatedAt') or '',
+                      'RecipientTrackingTable': recipient_table_name,
+                      'BatchTrackingTable': batch_table_name,
+                      'TrackingRetentionDays': ttl_days,
+                  })
+                  logger.info(f'Registered campaign {campaign_id} in {registry_table}')
+              except Exception as e:
+                  logger.warning(f'Could not register campaign {campaign_id}: {e}')
       Runtime: python3.13
       Timeout: 300
       MemorySize: 1024
       Environment:
         Variables:
+          LOG_LEVEL: !Ref LogLevel
           DYNAMODB_KMS_KEY_ID: !Ref DynamoDBKMSKey
+          CAMPAIGN_REGISTRY_TABLE: !Ref CampaignRegistry
+          TRACKING_RETENTION_DAYS: !Ref TrackingDataRetentionDays
       KmsKeyArn: !Ref LambdaKMSKeyArn
 
   DataExtractorLambda:
@@ -1305,18 +1555,39 @@ Resources:
           import time
           import csv
           import io
-          from datetime import datetime, timedelta
+          from datetime import datetime, timedelta, timezone
 
           # Configure logging
           logger = logging.getLogger()
-          logger.setLevel(logging.INFO)
+          logger.setLevel(getattr(logging, os.environ.get('LOG_LEVEL', 'WARN').upper(), logging.WARNING))
+
+          def tracking_expiration():
+              """Epoch seconds at which tracking items should expire, or None to keep them.
+
+              Driven by the TrackingDataRetentionDays stack parameter. Returning None means
+              the item is written without an ExpirationTime attribute, so DynamoDB TTL leaves
+              it alone permanently.
+              """
+              try:
+                  days = int(os.environ.get('TRACKING_RETENTION_DAYS', '400'))
+              except ValueError:
+                  days = 400
+              if days <= 0:
+                  return None
+              return int((datetime.now(timezone.utc) + timedelta(days=days)).timestamp())
 
           def lambda_handler(event, context):
               """
               Lambda function to fetch email addresses from a CSV file in S3 and create batch files
               Uses campaign-specific DynamoDB tables. CSV should have only email addresses.
               """
-              logger.info(f"Starting data extraction with event: {json.dumps(event)}")
+              # Log identifying fields only. The event carries the sender's address,
+              # so the whole payload is never written to CloudWatch Logs.
+              logger.info(
+                  f"Starting data extraction: campaignId={event.get('campaignId')} "
+                  f"templateName={event.get('templateName')} "
+                  f"recipientListTable={event.get('recipientListFile')}"
+              )
 
               # Check if this is an S3 event trigger (to prevent recursion)
               if 'Records' in event and any(record.get('eventSource') == 'aws:s3' for record in event.get('Records', [])):
@@ -1338,8 +1609,8 @@ Resources:
               recipient_list_table = event.get('recipientListFile')
               
               # Get sender information from event
-              sender_email = event.get('senderEmail', 'notifications@yourcompany.com')
-              sender_name = event.get('senderName', 'Your Company Name')
+              sender_email = event.get('senderEmail', 'notifications@example.com')
+              sender_name = event.get('senderName', 'AnyCompany')
 
               # Get campaign-specific table names from event
               campaign_id = event.get('campaignId')
@@ -1497,16 +1768,18 @@ Resources:
                       })
                       
                       # Add entry to campaign-specific DynamoDB batch tracking table
-                      expiration_time = int((datetime.now() + timedelta(days=90)).timestamp())
-                      batch_table.put_item(Item={
+                      batch_item = {
                           'BatchId': batch_id,
                           'Status': 'PENDING',
                           'CampaignId': campaign_id,
                           'RecipientCount': len(batch_recipients),
                           'S3Key': batch_key,
-                          'CreatedAt': datetime.now().isoformat(),
-                          'ExpirationTime': expiration_time
-                      })
+                          'CreatedAt': datetime.now().isoformat()
+                      }
+                      expiration_time = tracking_expiration()
+                      if expiration_time is not None:
+                          batch_item['ExpirationTime'] = expiration_time
+                      batch_table.put_item(Item=batch_item)
                       
                       batch_files_created += 1
                       processed += len(batch_recipients)
@@ -1605,9 +1878,11 @@ Resources:
       MemorySize: 2048
       Environment:
         Variables:
+          LOG_LEVEL: !Ref LogLevel
           RECIPIENTS_BUCKET: !Ref RecipientsBucket
           BATCH_BUCKET: !Ref EmailBatchBucket
           BATCH_SIZE: !Ref BatchSize
+          TRACKING_RETENTION_DAYS: !Ref TrackingDataRetentionDays
       KmsKeyArn: !Ref LambdaKMSKeyArn
 
   CampaignStatusCheckerLambda:
@@ -1622,19 +1897,24 @@ Resources:
       Code:
         ZipFile: |
           import json
+          import os
           import boto3
           import logging
           from datetime import datetime
 
           # Configure logging
           logger = logging.getLogger()
-          logger.setLevel(logging.INFO)
+          logger.setLevel(getattr(logging, os.environ.get('LOG_LEVEL', 'WARN').upper(), logging.WARNING))
 
           def lambda_handler(event, context):
               """
               Lambda function to check if all batches in a campaign have completed processing
               """
-              logger.info(f"Checking campaign status with event: {json.dumps(event)}")
+              # Log identifying fields only, consistent with the rest of the system.
+              logger.info(
+                  f"Checking campaign status: campaignId={event.get('campaignId')} "
+                  f"batchCount={len(event.get('batches', []))}"
+              )
               
               campaign_id = event.get('campaignId')
               batch_table_name = event.get('batchTrackingTable')
@@ -1690,6 +1970,10 @@ Resources:
       Runtime: python3.13
       Timeout: 30
       MemorySize: 128
+      Environment:
+        Variables:
+          LOG_LEVEL: !Ref LogLevel
+      KmsKeyArn: !Ref LambdaKMSKeyArn
 
   BatchStatusCheckerLambda:
     Type: AWS::Lambda::Function
@@ -1703,6 +1987,7 @@ Resources:
       Code:
         ZipFile: |
           import json
+          import os
           import decimal
           import boto3
           import logging
@@ -1710,7 +1995,7 @@ Resources:
 
           # Configure logging
           logger = logging.getLogger()
-          logger.setLevel(logging.INFO)
+          logger.setLevel(getattr(logging, os.environ.get('LOG_LEVEL', 'WARN').upper(), logging.WARNING))
 
           # Custom JSON encoder to handle Decimal types
           class DecimalEncoder(json.JSONEncoder):
@@ -1724,8 +2009,12 @@ Resources:
               Lambda function to check if a single batch has completed processing
               Uses campaign-specific DynamoDB tables
               """
-              # Log received event - use custom encoder for any Decimal types
-              logger.info(f"Checking batch status with event: {json.dumps(event, cls=DecimalEncoder)}")
+              # Log identifying fields only, consistent with the rest of the system.
+              logger.info(
+                  f"Checking batch status: batchId={event.get('batchId')} "
+                  f"campaignId={event.get('campaignId')} "
+                  f"waitIterations={event.get('waitIterations', 0)}"
+              )
               
               # Get parameters from event
               batch_id = event.get('batchId')
@@ -1856,6 +2145,10 @@ Resources:
       Runtime: python3.13
       Timeout: 60
       MemorySize: 128
+      Environment:
+        Variables:
+          LOG_LEVEL: !Ref LogLevel
+      KmsKeyArn: !Ref LambdaKMSKeyArn
 
   BatchProcessorLambda:
     Type: AWS::Lambda::Function
@@ -1877,14 +2170,18 @@ Resources:
 
           # Configure logging
           logger = logging.getLogger()
-          logger.setLevel(logging.INFO)
+          logger.setLevel(getattr(logging, os.environ.get('LOG_LEVEL', 'WARN').upper(), logging.WARNING))
 
           def lambda_handler(event, context):
               """
               Lambda function to process a batch file and queue messages to SQS
               Uses campaign-specific DynamoDB tables
               """
-              logger.info(f"Processing batch with event: {json.dumps(event)}")
+              # Log identifying fields only, consistent with the rest of the system.
+              logger.info(
+                  f"Processing batch: batchId={event.get('batchId')} "
+                  f"campaignId={event.get('campaignId')} objectKey={event.get('objectKey')}"
+              )
               
               # Get batch information from the event
               batch_id = event.get('batchId')
@@ -2133,6 +2430,7 @@ Resources:
       MemorySize: 1024
       Environment:
         Variables:
+          LOG_LEVEL: !Ref LogLevel
           S3_BUCKET: !Ref EmailBatchBucket
           EMAIL_QUEUE_URL: !GetAtt EmailQueue.QueueUrl
           MONITORING_STATE_MACHINE_ARN: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:${AWS::StackName}-EmailBatchMonitor-StateMachine
@@ -2153,30 +2451,48 @@ Resources:
       Code:
         ZipFile: |
           import json
+          import os
           import boto3
           from botocore.exceptions import ClientError
           import logging
-          import os
 
           # Configure logging
           logger = logging.getLogger()
-          logger.setLevel(logging.INFO)
+          logger.setLevel(getattr(logging, os.environ.get('LOG_LEVEL', 'WARN').upper(), logging.WARNING))
 
           # Initialize SESv2 client
           sesv2_client = boto3.client('sesv2')
 
+          CORS_ORIGIN = os.environ.get('ALLOWED_ORIGIN', 'NONE')
+
           def lambda_handler(event, context):
-              # Log the incoming event for debugging
-              logger.info(f"Event received: {json.dumps(event)}")
+              # Log request metadata only. The event body carries user-submitted
+              # template subject and HTML content.
+              logger.info(
+                  f"Template request: method={event.get('httpMethod')} "
+                  f"requestId={getattr(context, 'aws_request_id', 'unknown')}"
+              )
               
               # Extract HTTP method and path parameters
               http_method = event.get('httpMethod')
               path_parameters = event.get('pathParameters') or {}
               
+              # CORS headers
               headers = {
                   'Content-Type': 'application/json',
-                  'Access-Control-Allow-Origin': os.environ.get('ALLOWED_ORIGIN', 'NONE')
+                  'Access-Control-Allow-Origin': CORS_ORIGIN,
+                  'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+                  'Access-Control-Allow-Headers': 'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token',
+                  'Access-Control-Allow-Credentials': 'true'
               }
+              
+              # Handle preflight OPTIONS request
+              if http_method == 'OPTIONS':
+                  return {
+                      'statusCode': 200,
+                      'headers': headers,
+                      'body': json.dumps({'message': 'CORS preflight successful'})
+                  }
               
               try:
                   if http_method == 'GET':
@@ -2335,6 +2651,96 @@ Resources:
                               }
                           raise
                   
+                  elif http_method == 'PUT':
+                      # Update template
+                      if not path_parameters.get('templateName'):
+                          return {
+                              'statusCode': 400,
+                              'headers': headers,
+                              'body': json.dumps({
+                                  'message': 'Template name is required'
+                              })
+                          }
+                      
+                      try:
+                          if not event.get('body'):
+                              return {
+                                  'statusCode': 400,
+                                  'headers': headers,
+                                  'body': json.dumps({
+                                      'message': 'Request body is missing'
+                                  })
+                              }
+                          
+                          body = json.loads(event['body']) if isinstance(event['body'], str) else event['body']
+                          template_name = path_parameters['templateName']
+                          subject = body.get('subject')
+                          html_content = body.get('htmlContent')
+                          text_content = body.get('textContent')
+                          
+                          if not subject:
+                              return {
+                                  'statusCode': 400,
+                                  'headers': headers,
+                                  'body': json.dumps({
+                                      'message': 'subject is required'
+                                  })
+                              }
+                          
+                          logger.info(f"Updating template: {template_name}")
+                          
+                          template_content = {
+                              'Subject': subject
+                          }
+                          
+                          if html_content:
+                              if '{{amazonSESUnsubscribeUrl}}' not in html_content:
+                                  unsubscribe_html = '<p>To unsubscribe from this newsletter, <a href="{{amazonSESUnsubscribeUrl}}">click here</a>.</p>'
+                                  if '</body>' in html_content:
+                                      html_content = html_content.replace('</body>', f'{unsubscribe_html}</body>')
+                                  else:
+                                      html_content += unsubscribe_html
+                              template_content['Html'] = html_content
+                          
+                          if text_content:
+                              if '{{amazonSESUnsubscribeUrl}}' not in text_content:
+                                  unsubscribe_text = '\n\nTo unsubscribe from this newsletter, visit: {{amazonSESUnsubscribeUrl}}'
+                                  text_content += unsubscribe_text
+                              template_content['Text'] = text_content
+                          
+                          sesv2_client.update_email_template(
+                              TemplateName=template_name,
+                              TemplateContent=template_content
+                          )
+                          
+                          return {
+                              'statusCode': 200,
+                              'headers': headers,
+                              'body': json.dumps({
+                                  'message': 'Template updated successfully',
+                                  'templateName': template_name
+                              })
+                          }
+                          
+                      except json.JSONDecodeError:
+                          return {
+                              'statusCode': 400,
+                              'headers': headers,
+                              'body': json.dumps({
+                                  'message': 'Invalid JSON in request body'
+                              })
+                          }
+                      except ClientError as e:
+                          if e.response['Error']['Code'] == 'NotFoundException':
+                              return {
+                                  'statusCode': 404,
+                                  'headers': headers,
+                                  'body': json.dumps({
+                                      'message': f"Template '{template_name}' not found"
+                                  })
+                              }
+                          raise
+                  
                   elif http_method == 'DELETE':
                       # Delete template
                       if not path_parameters.get('templateName'):
@@ -2416,6 +2822,7 @@ Resources:
                   }
       Environment:
         Variables:
+          LOG_LEVEL: !Ref LogLevel
           ALLOWED_ORIGIN: !Ref AllowedOrigin
 
   ListVerifiedEmailsLambda:
@@ -2460,6 +2867,8 @@ Resources:
                       'headers': {
                           'Content-Type': 'application/json',
                           'Access-Control-Allow-Origin': CORS_ORIGIN,
+                          'Access-Control-Allow-Methods': 'GET, OPTIONS',
+                          'Access-Control-Allow-Headers': 'Content-Type'
                       },
                       'body': json.dumps({
                           'emails': verified_emails
@@ -2541,6 +2950,8 @@ Resources:
                       'headers': {
                           'Content-Type': 'application/json',
                           'Access-Control-Allow-Origin': CORS_ORIGIN,
+                          'Access-Control-Allow-Methods': 'GET, OPTIONS',
+                          'Access-Control-Allow-Headers': 'Content-Type'
                       },
                       'body': json.dumps({
                           'contactListName': contact_list_name,
@@ -2580,6 +2991,7 @@ Resources:
           import boto3
           import os
           import base64
+          import hashlib
           import logging
           import re
           import uuid
@@ -2587,13 +2999,26 @@ Resources:
 
           # Configure logging
           logger = logging.getLogger()
-          logger.setLevel(logging.INFO)
+          logger.setLevel(getattr(logging, os.environ.get('LOG_LEVEL', 'WARN').upper(), logging.WARNING))
+
+          CORS_ORIGIN = os.environ.get('ALLOWED_ORIGIN', 'NONE')
+
+          def mask_email(address):
+              """Short digest of an address, for correlating log lines without
+              writing the address itself to CloudWatch Logs. Per-recipient status
+              lives in the DynamoDB tracking table, not in the logs."""
+              if not address:
+                  return 'unknown'
+              return 'sha256:' + hashlib.sha256(address.encode('utf-8')).hexdigest()[:12]
 
           def lambda_handler(event, context):
               """
               Lambda function to send adhoc emails directly via API Gateway
               """
-              logger.info(f"Received adhoc email request: {json.dumps(event)}")
+              # Log request metadata only. The event body carries recipient and
+              # sender addresses plus the message content, none of which belongs
+              # in CloudWatch Logs.
+              logger.info(f"Received adhoc email request: requestId={getattr(context, 'aws_request_id', 'unknown')}")
               
               try:
                   # Parse request body
@@ -2620,7 +3045,7 @@ Resources:
                           'statusCode': 400,
                           'headers': {
                               'Content-Type': 'application/json',
-                              'Access-Control-Allow-Origin': os.environ.get('ALLOWED_ORIGIN', 'NONE'),
+                              'Access-Control-Allow-Origin': CORS_ORIGIN,
                           },
                           'body': json.dumps({
                               'error': 'Missing required fields: to, from, subject'
@@ -2632,12 +3057,32 @@ Resources:
                           'statusCode': 400,
                           'headers': {
                               'Content-Type': 'application/json',
-                              'Access-Control-Allow-Origin': os.environ.get('ALLOWED_ORIGIN', 'NONE'),
+                              'Access-Control-Allow-Origin': CORS_ORIGIN,
                           },
                           'body': json.dumps({
                               'error': 'Either htmlContent or textContent is required'
                           })
                       }
+                  
+                  # Validate attachment filenames before they are interpolated into an
+                  # S3 key further down. Without this a filename such as
+                  # ../../templates/x lets the caller write to an arbitrary key in the
+                  # attachments bucket, which also holds campaign templates that the
+                  # sender lambda reads back. Mirrors the check already applied in
+                  # EmailCampaignInitiatorLambda so both entry points behave the same.
+                  for att in attachments:
+                      fname = att.get('filename', '')
+                      if not fname or len(fname) > 255 or re.search(r'[/\\:\x00]', fname) or fname.startswith('.'):
+                          return {
+                              'statusCode': 400,
+                              'headers': {
+                                  'Content-Type': 'application/json',
+                                  'Access-Control-Allow-Origin': CORS_ORIGIN,
+                              },
+                              'body': json.dumps({
+                                  'error': 'Invalid attachment filename. No path separators, null bytes, or leading dots.'
+                              })
+                          }
                   
                   # Initialize SES client
                   ses_client = boto3.client('sesv2')
@@ -2759,16 +3204,44 @@ Resources:
                           # Update the content with modified HTML
                           email_params['Content']['Simple']['Body']['Html']['Data'] = html_content
                   
+                  # Add tokenized Reply-To for Please-Reply integration
+                  token_generator_fn = os.environ.get('TOKEN_GENERATOR_FN')
+                  if token_generator_fn:
+                      try:
+                          lambda_client = boto3.client('lambda')
+                          token_payload = json.dumps({
+                              'customerId': to_email,
+                              'campaignId': 'adhoc'
+                          })
+                          token_response = lambda_client.invoke(
+                              FunctionName=token_generator_fn,
+                              InvocationType='RequestResponse',
+                              Payload=token_payload.encode('utf-8')
+                          )
+                          token_result = json.loads(token_response['Payload'].read())
+                          token_body = json.loads(token_result.get('body', '{}'))
+                          reply_to = token_body.get('replyToEmail')
+                          if reply_to:
+                              email_params['ReplyToAddresses'] = [reply_to]
+                              logger.info(f"Set tokenized Reply-To for {mask_email(to_email)}")
+                      except Exception as token_err:
+                          logger.warning(f"Token generation failed for {mask_email(to_email)}, sending without Reply-To: {token_err}")
+                  
+                  # Add configuration set if available
+                  config_set = os.environ.get('SES_CONFIGURATION_SET')
+                  if config_set:
+                      email_params['ConfigurationSetName'] = config_set
+                  
                   # Send email
                   response = ses_client.send_email(**email_params)
                   
-                  logger.info(f"Email sent successfully to {to_email}, MessageId: {response.get('MessageId')}")
+                  logger.info(f"Email sent successfully to {mask_email(to_email)}, MessageId: {response.get('MessageId')}")
                   
                   return {
                       'statusCode': 200,
                       'headers': {
                           'Content-Type': 'application/json',
-                          'Access-Control-Allow-Origin': os.environ.get('ALLOWED_ORIGIN', 'NONE'),
+                          'Access-Control-Allow-Origin': CORS_ORIGIN,
                       },
                       'body': json.dumps({
                           'message': 'Email sent successfully',
@@ -2783,7 +3256,7 @@ Resources:
                       'statusCode': 500,
                       'headers': {
                           'Content-Type': 'application/json',
-                          'Access-Control-Allow-Origin': os.environ.get('ALLOWED_ORIGIN', 'NONE'),
+                          'Access-Control-Allow-Origin': CORS_ORIGIN,
                       },
                       'body': json.dumps({
                           'error': 'Failed to send email',
@@ -2842,10 +3315,13 @@ Resources:
       MemorySize: 512
       Environment:
         Variables:
+          LOG_LEVEL: !Ref LogLevel
           ATTACHMENTS_BUCKET: !Ref EmailAttachmentsBucket
           CONTACT_LIST_NAME: !Ref ContactListName
           TOPIC_NAME: !If [HasTopic, !Ref TopicName, ""]
           ALLOWED_ORIGIN: !Ref AllowedOrigin
+          SES_CONFIGURATION_SET: !If [HasConfigSet, !Ref SESConfigurationSetName, ""]
+          TOKEN_GENERATOR_FN: !If [HasTokenGenerator, !Ref TokenGeneratorFunctionArn, ""]
       KmsKeyArn: !Ref LambdaKMSKeyArn
 
   EmailSenderLambda:
@@ -2862,13 +3338,38 @@ Resources:
           import json
           import os
           import boto3
+          import hashlib
           import logging
           import base64
-          from datetime import datetime, timedelta
+          import html as html_lib
+          from datetime import datetime, timedelta, timezone
 
           # Configure logging
           logger = logging.getLogger()
-          logger.setLevel(logging.INFO)
+          logger.setLevel(getattr(logging, os.environ.get('LOG_LEVEL', 'WARN').upper(), logging.WARNING))
+
+          def mask_email(address):
+              """Short digest of an address, for correlating log lines without
+              writing the address itself to CloudWatch Logs. Per-recipient status
+              lives in the DynamoDB tracking table, not in the logs."""
+              if not address:
+                  return 'unknown'
+              return 'sha256:' + hashlib.sha256(address.encode('utf-8')).hexdigest()[:12]
+
+          def tracking_expiration():
+              """Epoch seconds at which tracking items should expire, or None to keep them.
+
+              Driven by the TrackingDataRetentionDays stack parameter. Returning None means
+              the item is written without an ExpirationTime attribute, so DynamoDB TTL leaves
+              it alone permanently.
+              """
+              try:
+                  days = int(os.environ.get('TRACKING_RETENTION_DAYS', '400'))
+              except ValueError:
+                  days = 400
+              if days <= 0:
+                  return None
+              return int((datetime.now(timezone.utc) + timedelta(days=days)).timestamp())
 
           def lambda_handler(event, context):
               """
@@ -2936,17 +3437,17 @@ Resources:
                           if 'Item' in response:
                               existing_item = response['Item']
                               if existing_item.get('Status') == 'SENT':
-                                  logger.info(f"Email already sent to {email} in campaign {campaign_id}, skipping")
+                                  logger.info(f"Email already sent to {mask_email(email)} in campaign {campaign_id}, skipping")
                                   successful_sends += 1
                                   batch_counts[batch_key]['success'] += 1
                                   continue
                               attempts = int(existing_item.get('Attempts', 0))
                       except Exception as e:
-                          logger.warning(f"Error checking recipient status for {email}: {str(e)}")
+                          logger.warning(f"Error checking recipient status for {mask_email(email)}: {str(e)}")
                           attempts = 0
                       
                       # Log the send attempt
-                      logger.info(f"Sending email to {email} for batch {batch_id}")
+                      logger.info(f"Sending email to {mask_email(email)} for batch {batch_id}")
                       
                       try:
                           # Initialize variables
@@ -2973,10 +3474,14 @@ Resources:
                               first_name = metadata.get('firstName', '')
                               last_name = metadata.get('lastName', '')
                               
-                              # Simple template variable replacement
+                              # Simple template variable replacement.
+                              # Recipient-supplied names are HTML-escaped before being
+                              # interpolated into HTML so a crafted name such as
+                              # <script>...</script> cannot become executable markup.
+                              # The text/plain body is not markup, so it uses raw values.
                               if html_content:
-                                  html_content = html_content.replace('{{firstName}}', first_name)
-                                  html_content = html_content.replace('{{lastName}}', last_name)
+                                  html_content = html_content.replace('{{firstName}}', html_lib.escape(first_name, quote=True))
+                                  html_content = html_content.replace('{{lastName}}', html_lib.escape(last_name, quote=True))
                               if text_content:
                                   text_content = text_content.replace('{{firstName}}', first_name)
                                   text_content = text_content.replace('{{lastName}}', last_name)
@@ -3127,10 +3632,27 @@ Resources:
                                   
                                   logger.info(f"Added {len(attachment_list)} attachments to email ({len(embedded_attachments)} embedded)")
                           
+                          # Add tokenized Reply-To for Please-Reply integration
+                          token_generator_fn = os.environ.get('TOKEN_GENERATOR_FN')
+                          if token_generator_fn:
+                              try:
+                                  reply_to = generate_token_reply_to(token_generator_fn, email, campaign_id)
+                                  if reply_to:
+                                      email_params['ReplyToAddresses'] = [reply_to]
+                                      logger.info(f"Set tokenized Reply-To for {mask_email(email)}")
+                              except Exception as token_err:
+                                  logger.warning(f"Token generation failed for {mask_email(email)}, sending without Reply-To: {token_err}")
+                          
                           # Add configuration set if available
                           config_set = os.environ.get('SES_CONFIGURATION_SET')
                           if config_set:
                               email_params['ConfigurationSetName'] = config_set
+                              # Add message tags so delivery events can be matched back to campaign
+                              email_params['EmailTags'] = [
+                                  {'Name': 'campaignId', 'Value': campaign_id},
+                                  {'Name': 'batchId', 'Value': batch_id},
+                                  {'Name': 'recipientTable', 'Value': recipient_table_name},
+                              ]
                           
                           # Add SES native subscription management
                           contact_list_name = os.environ.get('CONTACT_LIST_NAME')
@@ -3153,26 +3675,33 @@ Resources:
                                   
                                   logger.info(f"Added list management options: {list_management_options}")
                               elif not template_s3_key:
-                                  logger.warning(f"Cannot add unsubscribe link to {email} - template missing {{amazonSESUnsubscribeUrl}} placeholder")
+                                  logger.warning(f"Cannot add unsubscribe link to {mask_email(email)} - template missing {{amazonSESUnsubscribeUrl}} placeholder")
                           
-                          # Log the full email parameters for debugging
-                          logger.info(f"Email params for {email}: {json.dumps(email_params, default=str)}")
+                          # Log non-PII send metadata only. email_params carries the
+                          # recipient address and the rendered message body, so it is
+                          # never written to CloudWatch Logs.
+                          logger.info(
+                              f"Sending email: campaignId={campaign_id} batchId={batch_id} "
+                              f"listManagement={'ListManagementOptions' in email_params}"
+                          )
                           
                           # Send the email
                           response = ses_client.send_email(**email_params)
                           
                           # Record success in campaign-specific DynamoDB table
-                          expiration_time = int((datetime.now() + timedelta(days=90)).timestamp())
-                          recipient_table.put_item(Item={
+                          sent_item = {
                               'EmailAddress': email,
                               'BatchId': batch_id,
                               'CampaignId': campaign_id,
                               'Status': 'SENT',
-                              'SentTimestamp': datetime.now().isoformat(),
+                              'SentTimestamp': datetime.now(timezone.utc).isoformat(),
                               'MessageId': response.get('MessageId', ''),
-                              'ExpirationTime': expiration_time,
                               'Attempts': attempts + 1
-                          })
+                          }
+                          expiration_time = tracking_expiration()
+                          if expiration_time is not None:
+                              sent_item['ExpirationTime'] = expiration_time
+                          recipient_table.put_item(Item=sent_item)
                           
                           successful_sends += 1
                           batch_counts[batch_key]['success'] += 1
@@ -3195,7 +3724,7 @@ Resources:
                                   UpdateExpression="ADD FailedCount :fail",
                                   ExpressionAttributeValues={':fail': 1}
                               )
-                              logger.info(f"Recorded failure for {email} and updated batch {batch_id}")
+                              logger.info(f"Recorded failure for {mask_email(email)} and updated batch {batch_id}")
                           except Exception as record_e:
                               logger.error(f"Failed to record failure: {str(record_e)}")
                       
@@ -3288,33 +3817,56 @@ Resources:
               """Record a failed email send in DynamoDB"""
               try:
                   # Record failure in recipient tracking table
-                  expiration_time = int((datetime.now() + timedelta(days=90)).timestamp())
-                  recipient_table.put_item(Item={
+                  failure_item = {
                       'EmailAddress': email,
                       'BatchId': batch_id,
                       'CampaignId': campaign_id,
                       'Status': 'FAILED',
                       'ErrorMessage': error_message,
-                      'Timestamp': datetime.now().isoformat(),
-                      'ExpirationTime': expiration_time,
+                      'Timestamp': datetime.now(timezone.utc).isoformat(),
                       'Attempts': attempts
-                  })
+                  }
+                  expiration_time = tracking_expiration()
+                  if expiration_time is not None:
+                      failure_item['ExpirationTime'] = expiration_time
+                  recipient_table.put_item(Item=failure_item)
                   
-                  logger.info(f"Recorded failure for {email} in batch {batch_id}: {error_message}")
+                  logger.info(f"Recorded failure for {mask_email(email)} in batch {batch_id}: {error_message}")
               except Exception as e:
-                  logger.error(f"Failed to record failure for {email}: {str(e)}")
+                  logger.error(f"Failed to record failure for {mask_email(email)}: {str(e)}")
+
+          def generate_token_reply_to(function_arn, recipient_email, campaign_id):
+              """Invoke Please-Reply Token Generator to get a tokenized Reply-To address."""
+              lambda_client = boto3.client('lambda')
+              # Extract function name or ARN — Lambda invoke accepts both
+              payload = json.dumps({
+                  'customerId': recipient_email,
+                  'campaignId': campaign_id or 'campaign'
+              })
+              response = lambda_client.invoke(
+                  FunctionName=function_arn,
+                  InvocationType='RequestResponse',
+                  Payload=payload.encode('utf-8')
+              )
+              result = json.loads(response['Payload'].read())
+              body = json.loads(result.get('body', '{}'))
+              return body.get('replyToEmail')
           
       Runtime: python3.13
       Timeout: 30
       MemorySize: 256
       Environment:
         Variables:
+          LOG_LEVEL: !Ref LogLevel
           S3_BUCKET: !Ref EmailBatchBucket
           EMAIL_RATE_LIMIT: !Ref EmailRateLimit
           EMAIL_QUEUE_URL: !GetAtt EmailQueue.QueueUrl
           ATTACHMENTS_BUCKET: !Ref EmailAttachmentsBucket
           CONTACT_LIST_NAME: !Ref ContactListName
           TOPIC_NAME: !If [HasTopic, !Ref TopicName, ""]
+          SES_CONFIGURATION_SET: !If [HasConfigSet, !Ref SESConfigurationSetName, ""]
+          TOKEN_GENERATOR_FN: !If [HasTokenGenerator, !Ref TokenGeneratorFunctionArn, ""]
+          TRACKING_RETENTION_DAYS: !Ref TrackingDataRetentionDays
       KmsKeyArn: !Ref LambdaKMSKeyArn
 
   ###############################
@@ -3572,90 +4124,6 @@ Resources:
       RetentionInDays: 14
       KmsKeyId: !Ref CloudWatchLogsKMSKeyArn
 
-  EmailCampaignInitiatorLambdaLogGroup:
-    Type: AWS::Logs::LogGroup
-    Properties:
-      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-EmailCampaignInitiator
-      RetentionInDays: 14
-      KmsKeyId: !Ref CloudWatchLogsKMSKeyArn
-
-  CampaignStatusCheckerLambdaLogGroup:
-    Type: AWS::Logs::LogGroup
-    Properties:
-      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-CampaignStatusChecker
-      RetentionInDays: 14
-      KmsKeyId: !Ref CloudWatchLogsKMSKeyArn
-
-  BatchStatusCheckerLambdaLogGroup:
-    Type: AWS::Logs::LogGroup
-    Properties:
-      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-BatchStatusChecker
-      RetentionInDays: 14
-      KmsKeyId: !Ref CloudWatchLogsKMSKeyArn
-
-  BatchProcessorLambdaLogGroup:
-    Type: AWS::Logs::LogGroup
-    Properties:
-      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-EmailBatchProcessor
-      RetentionInDays: 14
-      KmsKeyId: !Ref CloudWatchLogsKMSKeyArn
-
-  ListVerifiedEmailsLambdaLogGroup:
-    Type: AWS::Logs::LogGroup
-    Properties:
-      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-ListVerifiedEmails
-      RetentionInDays: 14
-      KmsKeyId: !Ref CloudWatchLogsKMSKeyArn
-
-  ListSESTopicsLambdaLogGroup:
-    Type: AWS::Logs::LogGroup
-    Properties:
-      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-ListSESTopics
-      RetentionInDays: 14
-      KmsKeyId: !Ref CloudWatchLogsKMSKeyArn
-
-  AdhocEmailSenderLambdaLogGroup:
-    Type: AWS::Logs::LogGroup
-    Properties:
-      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-AdhocEmailSender
-      RetentionInDays: 14
-      KmsKeyId: !Ref CloudWatchLogsKMSKeyArn
-
-  GenerateUploadUrlLambdaLogGroup:
-    Type: AWS::Logs::LogGroup
-    Properties:
-      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-GenerateUploadUrl
-      RetentionInDays: 14
-      KmsKeyId: !Ref CloudWatchLogsKMSKeyArn
-
-  CreateRecipientsTableLambdaLogGroup:
-    Type: AWS::Logs::LogGroup
-    Properties:
-      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-CreateRecipientsTable
-      RetentionInDays: 14
-      KmsKeyId: !Ref CloudWatchLogsKMSKeyArn
-
-  ListRecipientsTablesLambdaLogGroup:
-    Type: AWS::Logs::LogGroup
-    Properties:
-      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-ListRecipientsTables
-      RetentionInDays: 14
-      KmsKeyId: !Ref CloudWatchLogsKMSKeyArn
-
-  CSVProcessorLambdaLogGroup:
-    Type: AWS::Logs::LogGroup
-    Properties:
-      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-CSVProcessor
-      RetentionInDays: 14
-      KmsKeyId: !Ref CloudWatchLogsKMSKeyArn
-
-  SESTemplateManagerLambdaLogGroup:
-    Type: AWS::Logs::LogGroup
-    Properties:
-      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-SESTemplateManager
-      RetentionInDays: 14
-      KmsKeyId: !Ref CloudWatchLogsKMSKeyArn
-
   ###############################
   # API Gateway Resources
   ###############################
@@ -3893,6 +4361,37 @@ Resources:
                 passthroughBehavior: "when_no_templates"
                 contentHandling: "CONVERT_TO_TEXT"
                 type: "aws_proxy"
+            put:
+              security:
+                - CognitoAuthorizer: []
+              parameters:
+              - name: "templateName"
+                in: "path"
+                required: true
+                schema:
+                  type: "string"
+              responses:
+                "200":
+                  description: "200 response"
+                  headers:
+                    Access-Control-Allow-Origin:
+                      schema:
+                        type: "string"
+                    Content-Type:
+                      schema:
+                        type: "string"
+              x-amazon-apigateway-integration:
+                uri: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${SESTemplateManagerLambda}/invocations"
+                httpMethod: "POST"
+                responses:
+                  default:
+                    statusCode: "200"
+                    responseParameters:
+                      method.response.header.Content-Type: "'application/json'"
+                      method.response.header.Access-Control-Allow-Origin: !Sub "'${AllowedOrigin}'"
+                passthroughBehavior: "when_no_templates"
+                contentHandling: "CONVERT_TO_TEXT"
+                type: "aws_proxy"
             options:
               parameters:
               - name: "templateName"
@@ -3926,7 +4425,7 @@ Resources:
                     responseParameters:
                       method.response.header.Access-Control-Max-Age: "'3600'"
                       method.response.header.Access-Control-Allow-Credentials: "'true'"
-                      method.response.header.Access-Control-Allow-Methods: "'GET,DELETE,OPTIONS'"
+                      method.response.header.Access-Control-Allow-Methods: "'GET,PUT,DELETE,OPTIONS'"
                       method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token,Accept'"
                       method.response.header.Access-Control-Allow-Origin: !Sub "'${AllowedOrigin}'"
                 requestTemplates:
@@ -3934,6 +4433,31 @@ Resources:
                 passthroughBehavior: "when_no_templates"
                 type: "mock"
           /campaigns:
+            get:
+              security:
+                - CognitoAuthorizer: []
+              responses:
+                "200":
+                  description: "200 response"
+                  headers:
+                    Access-Control-Allow-Origin:
+                      schema:
+                        type: "string"
+                    Content-Type:
+                      schema:
+                        type: "string"
+              x-amazon-apigateway-integration:
+                uri: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${CampaignListLambda}/invocations"
+                httpMethod: "POST"
+                responses:
+                  default:
+                    statusCode: "200"
+                    responseParameters:
+                      method.response.header.Content-Type: "'application/json'"
+                      method.response.header.Access-Control-Allow-Origin: !Sub "'${AllowedOrigin}'"
+                passthroughBehavior: "when_no_templates"
+                contentHandling: "CONVERT_TO_TEXT"
+                type: "aws_proxy"
             post:
               security:
                 - CognitoAuthorizer: []
@@ -3986,7 +4510,113 @@ Resources:
                     responseParameters:
                       method.response.header.Access-Control-Max-Age: "'3600'"
                       method.response.header.Access-Control-Allow-Credentials: "'true'"
-                      method.response.header.Access-Control-Allow-Methods: "'POST,OPTIONS'"
+                      method.response.header.Access-Control-Allow-Methods: "'GET,POST,OPTIONS'"
+                      method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token,Accept'"
+                      method.response.header.Access-Control-Allow-Origin: !Sub "'${AllowedOrigin}'"
+                requestTemplates:
+                  application/json: "{\"statusCode\": 200}"
+                passthroughBehavior: "when_no_templates"
+                type: "mock"
+          /campaigns/{campaignId}:
+            get:
+              security:
+                - CognitoAuthorizer: []
+              parameters:
+                - name: campaignId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+              responses:
+                "200":
+                  description: "200 response"
+                  headers:
+                    Access-Control-Allow-Origin:
+                      schema:
+                        type: "string"
+                    Content-Type:
+                      schema:
+                        type: "string"
+              x-amazon-apigateway-integration:
+                uri: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${CampaignListLambda}/invocations"
+                httpMethod: "POST"
+                responses:
+                  default:
+                    statusCode: "200"
+                    responseParameters:
+                      method.response.header.Content-Type: "'application/json'"
+                      method.response.header.Access-Control-Allow-Origin: !Sub "'${AllowedOrigin}'"
+                passthroughBehavior: "when_no_templates"
+                contentHandling: "CONVERT_TO_TEXT"
+                type: "aws_proxy"
+            # Updates the campaign's optional user-supplied name. Deliberately the only
+            # mutating verb on a campaign: it writes just that one attribute and never
+            # touches the campaign id or any tracking data.
+            put:
+              security:
+                - CognitoAuthorizer: []
+              parameters:
+                - name: campaignId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+              responses:
+                "200":
+                  description: "200 response"
+                  headers:
+                    Access-Control-Allow-Origin:
+                      schema:
+                        type: "string"
+                    Content-Type:
+                      schema:
+                        type: "string"
+              x-amazon-apigateway-integration:
+                uri: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${CampaignListLambda}/invocations"
+                httpMethod: "POST"
+                responses:
+                  default:
+                    statusCode: "200"
+                    responseParameters:
+                      method.response.header.Content-Type: "'application/json'"
+                      method.response.header.Access-Control-Allow-Origin: !Sub "'${AllowedOrigin}'"
+                passthroughBehavior: "when_no_templates"
+                contentHandling: "CONVERT_TO_TEXT"
+                type: "aws_proxy"
+            options:
+              parameters:
+                - name: campaignId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+              responses:
+                "200":
+                  description: "200 response"
+                  headers:
+                    Access-Control-Allow-Origin:
+                      schema:
+                        type: "string"
+                    Access-Control-Allow-Methods:
+                      schema:
+                        type: "string"
+                    Access-Control-Allow-Credentials:
+                      schema:
+                        type: "string"
+                    Access-Control-Max-Age:
+                      schema:
+                        type: "string"
+                    Access-Control-Allow-Headers:
+                      schema:
+                        type: "string"
+              x-amazon-apigateway-integration:
+                responses:
+                  default:
+                    statusCode: "200"
+                    responseParameters:
+                      method.response.header.Access-Control-Max-Age: "'3600'"
+                      method.response.header.Access-Control-Allow-Credentials: "'true'"
+                      method.response.header.Access-Control-Allow-Methods: "'GET,PUT,OPTIONS'"
                       method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token,Accept'"
                       method.response.header.Access-Control-Allow-Origin: !Sub "'${AllowedOrigin}'"
                 requestTemplates:
@@ -4047,6 +4677,126 @@ Resources:
                       method.response.header.Access-Control-Max-Age: "'3600'"
                       method.response.header.Access-Control-Allow-Credentials: "'true'"
                       method.response.header.Access-Control-Allow-Methods: "'GET,OPTIONS'"
+                      method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token,Accept'"
+                      method.response.header.Access-Control-Allow-Origin: !Sub "'${AllowedOrigin}'"
+                requestTemplates:
+                  application/json: "{\"statusCode\": 200}"
+                passthroughBehavior: "when_no_templates"
+                type: "mock"
+          /delete-recipients-table:
+            delete:
+              security:
+                - CognitoAuthorizer: []
+              responses:
+                "200":
+                  description: "200 response"
+                  headers:
+                    Access-Control-Allow-Origin:
+                      schema:
+                        type: "string"
+                    Content-Type:
+                      schema:
+                        type: "string"
+              x-amazon-apigateway-integration:
+                uri: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${DeleteRecipientsTableLambda}/invocations"
+                httpMethod: "POST"
+                responses:
+                  default:
+                    statusCode: "200"
+                    responseParameters:
+                      method.response.header.Content-Type: "'application/json'"
+                      method.response.header.Access-Control-Allow-Origin: !Sub "'${AllowedOrigin}'"
+                passthroughBehavior: "when_no_templates"
+                contentHandling: "CONVERT_TO_TEXT"
+                type: "aws_proxy"
+            options:
+              responses:
+                "200":
+                  description: "200 response"
+                  headers:
+                    Access-Control-Allow-Origin:
+                      schema:
+                        type: "string"
+                    Access-Control-Allow-Methods:
+                      schema:
+                        type: "string"
+                    Access-Control-Allow-Credentials:
+                      schema:
+                        type: "string"
+                    Access-Control-Max-Age:
+                      schema:
+                        type: "string"
+                    Access-Control-Allow-Headers:
+                      schema:
+                        type: "string"
+              x-amazon-apigateway-integration:
+                responses:
+                  default:
+                    statusCode: "200"
+                    responseParameters:
+                      method.response.header.Access-Control-Max-Age: "'3600'"
+                      method.response.header.Access-Control-Allow-Credentials: "'true'"
+                      method.response.header.Access-Control-Allow-Methods: "'DELETE,OPTIONS'"
+                      method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token,Accept'"
+                      method.response.header.Access-Control-Allow-Origin: !Sub "'${AllowedOrigin}'"
+                requestTemplates:
+                  application/json: "{\"statusCode\": 200}"
+                passthroughBehavior: "when_no_templates"
+                type: "mock"
+          /delete-recipient-file:
+            delete:
+              security:
+                - CognitoAuthorizer: []
+              responses:
+                "200":
+                  description: "200 response"
+                  headers:
+                    Access-Control-Allow-Origin:
+                      schema:
+                        type: "string"
+                    Content-Type:
+                      schema:
+                        type: "string"
+              x-amazon-apigateway-integration:
+                uri: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${DeleteRecipientFileLambda}/invocations"
+                httpMethod: "POST"
+                responses:
+                  default:
+                    statusCode: "200"
+                    responseParameters:
+                      method.response.header.Content-Type: "'application/json'"
+                      method.response.header.Access-Control-Allow-Origin: !Sub "'${AllowedOrigin}'"
+                passthroughBehavior: "when_no_templates"
+                contentHandling: "CONVERT_TO_TEXT"
+                type: "aws_proxy"
+            options:
+              responses:
+                "200":
+                  description: "200 response"
+                  headers:
+                    Access-Control-Allow-Origin:
+                      schema:
+                        type: "string"
+                    Access-Control-Allow-Methods:
+                      schema:
+                        type: "string"
+                    Access-Control-Allow-Credentials:
+                      schema:
+                        type: "string"
+                    Access-Control-Max-Age:
+                      schema:
+                        type: "string"
+                    Access-Control-Allow-Headers:
+                      schema:
+                        type: "string"
+              x-amazon-apigateway-integration:
+                responses:
+                  default:
+                    statusCode: "200"
+                    responseParameters:
+                      method.response.header.Access-Control-Max-Age: "'3600'"
+                      method.response.header.Access-Control-Allow-Credentials: "'true'"
+                      method.response.header.Access-Control-Allow-Methods: "'DELETE,OPTIONS'"
                       method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token,Accept'"
                       method.response.header.Access-Control-Allow-Origin: !Sub "'${AllowedOrigin}'"
                 requestTemplates:
@@ -4297,12 +5047,27 @@ Resources:
   # API Gateway Stage Variables
   EmailDistributionAPIStage:
     Type: AWS::ApiGateway::Stage
+    Metadata:
+      Comment: >-
+        X-Ray tracing is out of scope for this sample. The stage already emits
+        access logs, INFO-level method logs and CloudWatch metrics. Response
+        caching is intentionally disabled because this API mutates state.
+      checkov:
+        skip:
+          - id: CKV_AWS_73
+            comment: X-Ray out of scope; access logging, method logging and metrics are enabled.
+      guard:
+        SuppressedRules:
+          - API_GW_CACHE_ENABLED_AND_ENCRYPTED
     Properties:
       RestApiId: !Ref EmailDistributionAPI
       StageName: !Ref ApiGatewayStageName
-      DeploymentId: !Ref EmailDistributionAPIDeployment
+      # Must track the Deployment logical ID, which is bumped whenever the API
+      # definition changes. See the comment on that resource.
+      DeploymentId: !Ref EmailDistributionAPIDeploymentV2
       Variables:
         recipientsBucket: !Ref RecipientsBucket
+      CacheClusterEnabled: false
       AccessLogSetting:
         DestinationArn: !GetAtt ApiGatewayLogGroup.Arn
         Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","caller":"$context.identity.caller","user":"$context.identity.user","requestTime":"$context.requestTime","httpMethod":"$context.httpMethod","resourcePath":"$context.resourcePath","status":"$context.status","protocol":"$context.protocol","responseLength":"$context.responseLength","responseTime":"$context.responseTime","error":"$context.error.message","integrationError":"$context.integration.error","integrationStatus":"$context.integration.status","integrationLatency":"$context.integration.latency","integrationRequestId":"$context.integration.requestId","userAgent":"$context.identity.userAgent"}'
@@ -4341,8 +5106,30 @@ Resources:
       ManagedPolicyArns:
         - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs
 
+  ###############################
   # API Gateway Deployment
-  EmailDistributionAPIDeployment:
+  #
+  # !!! BUMP THE LOGICAL ID BELOW WHENEVER THE API DEFINITION CHANGES !!!
+  #
+  # An API Gateway deployment is an immutable snapshot of the API taken when the
+  # resource is created. CloudFormation only creates a new snapshot when this
+  # resource's own logical ID changes: editing the RestApi 'Body' above leaves this
+  # resource identical, so CloudFormation makes no change and the stage carries on
+  # serving the previous snapshot. The symptom is a deploy that reports success while
+  # the live API still lacks the new route - a preflight rejecting the new method with
+  # "not allowed by Access-Control-Allow-Methods" is the usual first sign.
+  #
+  # Note that adding a version marker to Description does NOT work: Description is an
+  # in-place update ("no interruption"), so it mutates the existing deployment's
+  # description without producing a new snapshot.
+  #
+  # So: any time a path, method, integration or CORS header in the Body above is
+  # changed, increment the V<n> suffix here and in the Stage's DeploymentId. That is
+  # the same mechanism the CDK automates by hashing the API model into this logical ID.
+  #
+  # V2: added PUT /campaigns/{campaignId} for editing a campaign's name.
+  ###############################
+  EmailDistributionAPIDeploymentV2:
     Type: AWS::ApiGateway::Deployment
     DependsOn:
       - ApiGatewayAccount
@@ -4415,6 +5202,14 @@ Resources:
       Principal: apigateway.amazonaws.com
       SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${EmailDistributionAPI}/*/*"
 
+  CampaignListLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref CampaignListLambda
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${EmailDistributionAPI}/*/*"
+
   ListSESTopicsLambdaPermission:
     Type: AWS::Lambda::Permission
     Properties:
@@ -4444,7 +5239,7 @@ Resources:
           from botocore.exceptions import ClientError
 
           def lambda_handler(event, context):
-              cors_origin = os.environ.get('ALLOWED_ORIGIN', 'NONE')
+              CORS_ORIGIN = os.environ.get('ALLOWED_ORIGIN', 'NONE')
               try:
                   s3_client = boto3.client('s3')
                   bucket_name = os.environ['RECIPIENTS_BUCKET']
@@ -4476,7 +5271,9 @@ Resources:
                       'statusCode': 200,
                       'headers': {
                           'Content-Type': 'application/json',
-                          'Access-Control-Allow-Origin': cors_origin,
+                          'Access-Control-Allow-Origin': CORS_ORIGIN,
+                          'Access-Control-Allow-Headers': 'Content-Type,Authorization',
+                          'Access-Control-Allow-Methods': 'GET,POST,OPTIONS'
                       },
                       'body': json.dumps({
                           'uploadUrl': presigned_url,
@@ -4490,7 +5287,7 @@ Resources:
                       'statusCode': 500,
                       'headers': {
                           'Content-Type': 'application/json',
-                          'Access-Control-Allow-Origin': cors_origin,
+                          'Access-Control-Allow-Origin': CORS_ORIGIN,
                       },
                       'body': json.dumps({
                           'error': 'Failed to generate upload URL'
@@ -4502,7 +5299,7 @@ Resources:
                       'statusCode': 500,
                       'headers': {
                           'Content-Type': 'application/json',
-                          'Access-Control-Allow-Origin': cors_origin,
+                          'Access-Control-Allow-Origin': CORS_ORIGIN,
                       },
                       'body': json.dumps({
                           'error': 'Internal server error'
@@ -4543,7 +5340,7 @@ Resources:
           from botocore.exceptions import ClientError
 
           def lambda_handler(event, context):
-              cors_origin = os.environ.get('ALLOWED_ORIGIN', 'NONE')
+              CORS_ORIGIN = os.environ.get('ALLOWED_ORIGIN', 'NONE')
               try:
                   # Parse request body
                   if 'body' in event:
@@ -4563,7 +5360,7 @@ Resources:
                           'statusCode': 400,
                           'headers': {
                               'Content-Type': 'application/json',
-                              'Access-Control-Allow-Origin': cors_origin,
+                              'Access-Control-Allow-Origin': CORS_ORIGIN,
                           },
                           'body': json.dumps({
                               'error': 'No recipients provided'
@@ -4640,7 +5437,7 @@ Resources:
                       'statusCode': 201,
                       'headers': {
                           'Content-Type': 'application/json',
-                          'Access-Control-Allow-Origin': cors_origin,
+                          'Access-Control-Allow-Origin': CORS_ORIGIN,
                       },
                       'body': json.dumps({
                           'message': 'Recipients table created successfully',
@@ -4655,7 +5452,7 @@ Resources:
                       'statusCode': 500,
                       'headers': {
                           'Content-Type': 'application/json',
-                          'Access-Control-Allow-Origin': cors_origin,
+                          'Access-Control-Allow-Origin': CORS_ORIGIN,
                       },
                       'body': json.dumps({
                           'error': f'AWS error: {str(e)}'
@@ -4666,7 +5463,7 @@ Resources:
                       'statusCode': 500,
                       'headers': {
                           'Content-Type': 'application/json',
-                          'Access-Control-Allow-Origin': cors_origin,
+                          'Access-Control-Allow-Origin': CORS_ORIGIN,
                       },
                       'body': json.dumps({
                           'error': f'Internal server error: {str(e)}'
@@ -4705,30 +5502,73 @@ Resources:
           import boto3
           import os
           from botocore.exceptions import ClientError
+          from datetime import datetime
 
           def lambda_handler(event, context):
-              cors_origin = os.environ.get('ALLOWED_ORIGIN', 'NONE')
+              CORS_ORIGIN = os.environ.get('ALLOWED_ORIGIN', 'NONE')
               try:
                   dynamodb = boto3.resource('dynamodb')
+                  dynamodb_client = boto3.client('dynamodb')
+                  s3_client = boto3.client('s3')
                   registry_table = dynamodb.Table(os.environ['REGISTRY_TABLE'])
+                  recipients_bucket = os.environ.get('RECIPIENTS_BUCKET', '')
+                  
+                  # Check for lite mode (skip expensive metadata lookups)
+                  query_params = event.get('queryStringParameters') or {}
+                  lite_mode = (query_params.get('lite') or '').lower() == 'true'
                   
                   # Scan the registry table to get all recipient tables
                   response = registry_table.scan()
                   
                   tables = []
                   for item in response.get('Items', []):
-                      tables.append({
-                          'name': item.get('TableName', ''),
+                      table_name = item.get('TableName', '')
+                      s3_key = item.get('S3Key', '')
+                      source = item.get('Source', 'csv')
+                      created_at = item.get('CreatedAt', '')
+                      
+                      entry = {
+                          'name': table_name,
                           'originalFilename': item.get('OriginalFilename', ''),
-                          'createdAt': item.get('CreatedAt', ''),
-                          'source': item.get('Source', 'csv')
-                      })
+                          'createdAt': created_at,
+                          'source': source,
+                          's3Key': s3_key
+                      }
+                      
+                      # Only fetch size/lastModified when not in lite mode
+                      if not lite_mode:
+                          size = 0
+                          last_modified = created_at
+                          
+                          try:
+                              if source == 'manual':
+                                  try:
+                                      table_desc = dynamodb_client.describe_table(TableName=table_name)
+                                      size = table_desc['Table'].get('ItemCount', 0) * 100
+                                      last_modified = table_desc['Table'].get('CreationDateTime', datetime.now()).isoformat()
+                                  except:
+                                      size = 0
+                              else:
+                                  if recipients_bucket and s3_key and s3_key != 'manual-entry':
+                                      try:
+                                          s3_obj = s3_client.head_object(Bucket=recipients_bucket, Key=s3_key)
+                                          size = s3_obj.get('ContentLength', 0)
+                                          last_modified = s3_obj.get('LastModified', datetime.now()).isoformat()
+                                      except:
+                                          size = 0
+                          except Exception as e:
+                              print(f"Error getting size/modified for {table_name}: {e}")
+                          
+                          entry['size'] = size
+                          entry['lastModified'] = last_modified
+                      
+                      tables.append(entry)
                   
                   return {
                       'statusCode': 200,
                       'headers': {
                           'Content-Type': 'application/json',
-                          'Access-Control-Allow-Origin': cors_origin,
+                          'Access-Control-Allow-Origin': CORS_ORIGIN,
                       },
                       'body': json.dumps({
                           'files': tables
@@ -4740,7 +5580,7 @@ Resources:
                       'statusCode': 500,
                       'headers': {
                           'Content-Type': 'application/json',
-                          'Access-Control-Allow-Origin': cors_origin,
+                          'Access-Control-Allow-Origin': CORS_ORIGIN,
                       },
                       'body': json.dumps({
                           'error': f'AWS error: {str(e)}'
@@ -4751,7 +5591,7 @@ Resources:
                       'statusCode': 500,
                       'headers': {
                           'Content-Type': 'application/json',
-                          'Access-Control-Allow-Origin': cors_origin,
+                          'Access-Control-Allow-Origin': CORS_ORIGIN,
                       },
                       'body': json.dumps({
                           'error': f'Internal server error: {str(e)}'
@@ -4761,6 +5601,7 @@ Resources:
         Variables:
           REGISTRY_TABLE: !Ref RecipientTablesRegistry
           DYNAMODB_KMS_KEY_ID: !Ref DynamoDBKMSKey
+          RECIPIENTS_BUCKET: !Ref RecipientsBucket
           ALLOWED_ORIGIN: !Ref AllowedOrigin
       KmsKeyArn: !Ref LambdaKMSKeyArn
 
@@ -4769,6 +5610,237 @@ Resources:
     Properties:
       Action: lambda:InvokeFunction
       FunctionName: !Ref ListRecipientsTablesLambda
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${EmailDistributionAPI}/*/*"
+
+  DeleteRecipientsTableLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-DeleteRecipientsTable
+      ReservedConcurrentExecutions: 5
+      Handler: index.lambda_handler
+      Role: !GetAtt CSVProcessorRole.Arn
+      Runtime: python3.13
+      Timeout: 60
+      MemorySize: 256
+      DeadLetterConfig:
+        TargetArn: !GetAtt LambdaDeadLetterQueue.Arn
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import os
+          from botocore.exceptions import ClientError
+
+          def lambda_handler(event, context):
+              CORS_ORIGIN = os.environ.get('ALLOWED_ORIGIN', 'NONE')
+              try:
+                  # Parse request body
+                  if 'body' in event:
+                      if isinstance(event['body'], str):
+                          body = json.loads(event['body'])
+                      else:
+                          body = event['body']
+                  else:
+                      body = event
+                  
+                  table_name = body.get('tableName')
+                  
+                  if not table_name:
+                      return {
+                          'statusCode': 400,
+                          'headers': {
+                              'Content-Type': 'application/json',
+                              'Access-Control-Allow-Origin': CORS_ORIGIN
+                          },
+                          'body': json.dumps({
+                              'error': 'Table name is required'
+                          })
+                      }
+                  
+                  dynamodb = boto3.resource('dynamodb')
+                  dynamodb_client = boto3.client('dynamodb')
+                  
+                  # Delete the DynamoDB table
+                  try:
+                      dynamodb_client.delete_table(TableName=table_name)
+                      print(f"Deleted DynamoDB table: {table_name}")
+                  except ClientError as e:
+                      if e.response['Error']['Code'] != 'ResourceNotFoundException':
+                          raise
+                      print(f"Table {table_name} not found, continuing with registry cleanup")
+                  
+                  # Remove from registry
+                  registry_table = dynamodb.Table(os.environ['REGISTRY_TABLE'])
+                  try:
+                      registry_table.delete_item(
+                          Key={'TableName': table_name}
+                      )
+                      print(f"Removed {table_name} from registry")
+                  except ClientError as e:
+                      print(f"Error removing from registry: {e}")
+                  
+                  return {
+                      'statusCode': 200,
+                      'headers': {
+                          'Content-Type': 'application/json',
+                          'Access-Control-Allow-Origin': CORS_ORIGIN
+                      },
+                      'body': json.dumps({
+                          'message': f'Successfully deleted table {table_name}'
+                      })
+                  }
+                  
+              except ClientError as e:
+                  return {
+                      'statusCode': 500,
+                      'headers': {
+                          'Content-Type': 'application/json',
+                          'Access-Control-Allow-Origin': CORS_ORIGIN
+                      },
+                      'body': json.dumps({
+                          'error': f'AWS error: {str(e)}'
+                      })
+                  }
+              except Exception as e:
+                  return {
+                      'statusCode': 500,
+                      'headers': {
+                          'Content-Type': 'application/json',
+                          'Access-Control-Allow-Origin': CORS_ORIGIN
+                      },
+                      'body': json.dumps({
+                          'error': f'Internal server error: {str(e)}'
+                      })
+                  }
+      Environment:
+        Variables:
+          REGISTRY_TABLE: !Ref RecipientTablesRegistry
+          ALLOWED_ORIGIN: !Ref AllowedOrigin
+      KmsKeyArn: !Ref LambdaKMSKeyArn
+
+  DeleteRecipientsTableLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref DeleteRecipientsTableLambda
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${EmailDistributionAPI}/*/*"
+
+  DeleteRecipientFileLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-DeleteRecipientFile
+      ReservedConcurrentExecutions: 5
+      Handler: index.lambda_handler
+      Role: !GetAtt CSVProcessorRole.Arn
+      Runtime: python3.13
+      Timeout: 30
+      MemorySize: 128
+      DeadLetterConfig:
+        TargetArn: !GetAtt LambdaDeadLetterQueue.Arn
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import os
+          from botocore.exceptions import ClientError
+
+          def lambda_handler(event, context):
+              CORS_ORIGIN = os.environ.get('ALLOWED_ORIGIN', 'NONE')
+              try:
+                  # Parse request body
+                  if 'body' in event:
+                      if isinstance(event['body'], str):
+                          body = json.loads(event['body'])
+                      else:
+                          body = event['body']
+                  else:
+                      body = event
+                  
+                  file_key = body.get('fileKey')
+                  table_name = body.get('tableName')
+                  
+                  if not file_key or not table_name:
+                      return {
+                          'statusCode': 400,
+                          'headers': {
+                              'Content-Type': 'application/json',
+                              'Access-Control-Allow-Origin': CORS_ORIGIN
+                          },
+                          'body': json.dumps({
+                              'error': 'File key and table name are required'
+                          })
+                      }
+                  
+                  s3_client = boto3.client('s3')
+                  dynamodb = boto3.resource('dynamodb')
+                  bucket_name = os.environ['RECIPIENTS_BUCKET']
+                  
+                  # Delete the S3 file
+                  try:
+                      s3_client.delete_object(Bucket=bucket_name, Key=file_key)
+                      print(f"Deleted S3 file: {file_key}")
+                  except ClientError as e:
+                      if e.response['Error']['Code'] != 'NoSuchKey':
+                          raise
+                      print(f"File {file_key} not found, continuing with registry cleanup")
+                  
+                  # Remove from registry
+                  registry_table = dynamodb.Table(os.environ['REGISTRY_TABLE'])
+                  try:
+                      registry_table.delete_item(
+                          Key={'TableName': table_name}
+                      )
+                      print(f"Removed {table_name} from registry")
+                  except ClientError as e:
+                      print(f"Error removing from registry: {e}")
+                  
+                  return {
+                      'statusCode': 200,
+                      'headers': {
+                          'Content-Type': 'application/json',
+                          'Access-Control-Allow-Origin': CORS_ORIGIN
+                      },
+                      'body': json.dumps({
+                          'message': f'Successfully deleted file {file_key}'
+                      })
+                  }
+                  
+              except ClientError as e:
+                  return {
+                      'statusCode': 500,
+                      'headers': {
+                          'Content-Type': 'application/json',
+                          'Access-Control-Allow-Origin': CORS_ORIGIN
+                      },
+                      'body': json.dumps({
+                          'error': f'AWS error: {str(e)}'
+                      })
+                  }
+              except Exception as e:
+                  return {
+                      'statusCode': 500,
+                      'headers': {
+                          'Content-Type': 'application/json',
+                          'Access-Control-Allow-Origin': CORS_ORIGIN
+                      },
+                      'body': json.dumps({
+                          'error': f'Internal server error: {str(e)}'
+                      })
+                  }
+      Environment:
+        Variables:
+          RECIPIENTS_BUCKET: !Ref RecipientsBucket
+          REGISTRY_TABLE: !Ref RecipientTablesRegistry
+          ALLOWED_ORIGIN: !Ref AllowedOrigin
+      KmsKeyArn: !Ref LambdaKMSKeyArn
+
+  DeleteRecipientFileLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref DeleteRecipientFileLambda
       Principal: apigateway.amazonaws.com
       SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${EmailDistributionAPI}/*/*"
 
@@ -4797,19 +5869,23 @@ Resources:
           - Effect: Allow
             Action:
               - s3:GetObject
+              - s3:DeleteObject
             Resource: !Sub "${RecipientsBucket.Arn}/*"
           - Effect: Allow
             Action:
               - dynamodb:CreateTable
+              - dynamodb:DeleteTable
               - dynamodb:PutItem
               - dynamodb:UpdateItem
               - dynamodb:DescribeTable
+            # Recipient tables are dynamically named with recipients- prefix
             Resource: 
-              - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/*"
+              - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/recipients-*"
           - Effect: Allow
             Action:
               - dynamodb:PutItem
               - dynamodb:UpdateItem
+              - dynamodb:DeleteItem
               - dynamodb:Scan
             Resource: !GetAtt RecipientTablesRegistry.Arn
           - Effect: Allow
@@ -4897,6 +5973,264 @@ Resources:
         SSEEnabled: true
         KMSMasterKeyId: !Ref DynamoDBKMSKey
         SSEType: KMS
+
+  ###############################
+  # Campaign Registry
+  #
+  # Durable record of every campaign that has ever run. This exists because
+  # Step Functions only retains execution history for 90 days, and because a
+  # redeployment under a new stack name creates a new state machine whose
+  # history starts empty - both of which make past campaigns disappear from the
+  # monitor when Step Functions is the only source of truth.
+  #
+  # The table name is prefixed rather than stack-scoped so that the campaign
+  # list can discover registries belonging to previous deployments through the
+  # same ListTables pass it already performs. Retain policies keep the history
+  # even if the stack is torn down.
+  ###############################
+  CampaignRegistry:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub email-campaign-registry-${AWS::StackName}
+      AttributeDefinitions:
+        - AttributeName: CampaignId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: CampaignId
+          KeyType: HASH
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+        KMSMasterKeyId: !Ref DynamoDBKMSKey
+        SSEType: KMS
+      Tags:
+        - Key: ManagedBy
+          Value: MassEmailSystem
+
+  ###############################
+  # Campaign Registry Updater
+  #
+  # Records execution status changes in the registry while the execution is still
+  # visible to Step Functions. Without this the registry would only ever hold the
+  # RUNNING status written at setup time, and the real outcome would be lost once
+  # the 90 day execution history expired.
+  #
+  # Driven by EventBridge rather than polled, so it costs one invocation per state
+  # transition instead of one per monitor refresh.
+  ###############################
+  CampaignRegistryUpdaterPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Lets the campaign registry updater use its DLQ and the DynamoDB CMK
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - sqs:SendMessage
+            Resource: !GetAtt LambdaDeadLetterQueue.Arn
+          - Effect: Allow
+            Action:
+              - kms:Decrypt
+              - kms:DescribeKey
+            Resource: !Ref LambdaKMSKeyArn
+          - Effect: Allow
+            Action:
+              - kms:Decrypt
+              - kms:DescribeKey
+              - kms:Encrypt
+              - kms:GenerateDataKey
+            Resource: !GetAtt DynamoDBKMSKey.Arn
+
+  CampaignRegistryUpdaterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - !Ref CampaignRegistryWritePolicy
+        - !Ref CampaignRegistryUpdaterPolicy
+
+  CampaignRegistryUpdaterLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-CampaignRegistryUpdater
+      RetentionInDays: 14
+      KmsKeyId: !Ref CloudWatchLogsKMSKeyArn
+
+  CampaignRegistryUpdaterLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-CampaignRegistryUpdater
+      Runtime: python3.13
+      Handler: index.lambda_handler
+      Role: !GetAtt CampaignRegistryUpdaterRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      ReservedConcurrentExecutions: 5
+      KmsKeyArn: !Ref LambdaKMSKeyArn
+      DeadLetterConfig:
+        TargetArn: !GetAtt LambdaDeadLetterQueue.Arn
+      Environment:
+        Variables:
+          LOG_LEVEL: !Ref LogLevel
+          CAMPAIGN_REGISTRY_TABLE: !Ref CampaignRegistry
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          import os
+          from datetime import datetime, timezone
+
+          import boto3
+
+          logger = logging.getLogger()
+          logger.setLevel(getattr(logging, os.environ.get('LOG_LEVEL', 'WARN').upper(), logging.WARNING))
+
+          REGISTRY_TABLE = os.environ.get('CAMPAIGN_REGISTRY_TABLE', '')
+          NAME_PREFIX = 'Campaign-'
+
+          def lambda_handler(event, context):
+              """Apply a Step Functions execution status change to the campaign registry."""
+              detail = event.get('detail') or {}
+              name = detail.get('name') or ''
+              status = detail.get('status') or ''
+
+              campaign_id = name[len(NAME_PREFIX):] if name.startswith(NAME_PREFIX) else name
+              if not campaign_id:
+                  logger.warning('Execution name missing from event; nothing to update')
+                  return {'updated': False}
+              if not REGISTRY_TABLE:
+                  logger.warning('CAMPAIGN_REGISTRY_TABLE is not set; nothing to update')
+                  return {'updated': False}
+
+              now = datetime.now(timezone.utc).isoformat()
+
+              # Always reflect the newest transition.
+              latest = {'Status': status, 'LastStatusChange': now}
+              end_time = _iso_utc(detail.get('stopDate'))
+              if end_time:
+                  latest['EndTime'] = end_time
+              if detail.get('executionArn'):
+                  latest['ExecutionArn'] = detail['executionArn']
+              total_recipients = _total_recipients(detail)
+              if total_recipients:
+                  latest['TotalRecipients'] = total_recipients
+
+              # Only used to backfill a campaign that was never registered, so a good
+              # registration is never overwritten with weaker data from the event.
+              input_data = _as_dict(detail.get('input'))
+              fallback = {
+                  'CampaignName': input_data.get('campaignName') or campaign_id,
+                  'TemplateName': input_data.get('templateName') or '',
+                  'SenderEmail': input_data.get('senderEmail') or '',
+                  'StartTime': _iso_utc(detail.get('startDate')) or now,
+              }
+
+              # The user-supplied campaign name is editable from the monitor, so it is only
+              # ever backfilled, never set. if_not_exists already guarantees that; it is
+              # added only when the sender actually supplied one so that an unnamed campaign
+              # is not given an empty DisplayName it would then have to be edited out of.
+              display_name = str(input_data.get('displayName') or '').strip()
+              if display_name:
+                  fallback['DisplayName'] = display_name
+
+              expressions = []
+              names = {}
+              values = {}
+              for i, (key, value) in enumerate(latest.items()):
+                  names[f'#l{i}'] = key
+                  values[f':l{i}'] = value
+                  expressions.append(f'#l{i} = :l{i}')
+              for i, (key, value) in enumerate(fallback.items()):
+                  names[f'#f{i}'] = key
+                  values[f':f{i}'] = value
+                  expressions.append(f'#f{i} = if_not_exists(#f{i}, :f{i})')
+
+              # UpdateItem creates the row when absent, so a campaign whose registration
+              # failed at setup time still ends up in the registry.
+              boto3.resource('dynamodb').Table(REGISTRY_TABLE).update_item(
+                  Key={'CampaignId': campaign_id},
+                  UpdateExpression='SET ' + ', '.join(expressions),
+                  ExpressionAttributeNames=names,
+                  ExpressionAttributeValues=values,
+              )
+              logger.info(f'Registry updated: {campaign_id} -> {status}')
+              return {'updated': True, 'campaignId': campaign_id, 'status': status}
+
+          def _as_dict(raw):
+              """Parse an execution input/output payload, which may be a JSON string."""
+              if not raw:
+                  return {}
+              if isinstance(raw, dict):
+                  return raw
+              try:
+                  parsed = json.loads(raw)
+              except (ValueError, TypeError):
+                  return {}
+              return parsed if isinstance(parsed, dict) else {}
+
+          def _total_recipients(detail):
+              """Recipient count from the execution output, 0 if not yet known."""
+              extraction = _as_dict(_as_dict(detail.get('output')).get('extractionResult'))
+              try:
+                  return int(extraction.get('processedRecipients')
+                             or extraction.get('totalRecipients') or 0)
+              except (TypeError, ValueError):
+                  return 0
+
+          def _iso_utc(value):
+              """Normalise a timestamp to an ISO 8601 UTC string.
+
+              EventBridge delivers Step Functions timestamps as epoch milliseconds, while
+              the rest of the system stores ISO strings. Campaigns are ordered by comparing
+              these strings, so they must all use the same representation.
+              """
+              if value in (None, ''):
+                  return ''
+              if isinstance(value, bool):
+                  return ''
+              if isinstance(value, (int, float)):
+                  try:
+                      return datetime.fromtimestamp(value / 1000, tz=timezone.utc).isoformat()
+                  except (ValueError, OSError, OverflowError):
+                      return ''
+              return str(value)
+
+  CampaignRegistryUpdateRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Keeps the campaign registry current as campaign executions change state
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.states
+        detail-type:
+          - Step Functions Execution Status Change
+        detail:
+          stateMachineArn:
+            - !Ref CampaignInitiatorStateMachine
+      Targets:
+        - Arn: !GetAtt CampaignRegistryUpdaterLambda.Arn
+          Id: CampaignRegistryUpdaterTarget
+
+  CampaignRegistryUpdaterPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt CampaignRegistryUpdaterLambda.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt CampaignRegistryUpdateRule.Arn
 
   ###############################
   # CSV Processor Lambda
@@ -5144,6 +6478,1399 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions:
         - !Ref EmailErrorNotificationTopic
+
+  ###############################
+  # Campaign List Lambda
+  ###############################
+  CampaignListLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-CampaignList
+      RetentionInDays: 14
+      KmsKeyId: !Ref CloudWatchLogsKMSKeyArn
+
+  CampaignListStepFunctionsPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Allows CampaignList Lambda to list and describe Step Function executions
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - states:ListExecutions
+              - states:DescribeExecution
+            Resource:
+              - !Ref CampaignInitiatorStateMachine
+              - !Sub "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:${AWS::StackName}-EmailCampaignProcessor-StateMachine:*"
+
+  CampaignListDynamoDBPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Allows CampaignList Lambda to read campaign tracking tables
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - dynamodb:Scan
+              - dynamodb:GetItem
+              - dynamodb:Query
+              - dynamodb:DescribeTable
+            # Dynamic campaign-specific table names require wildcard pattern
+            Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/*email-*-tracking*
+          # ListTables is required to discover archived campaigns whose Step Functions
+          # execution history has expired or belongs to a previous deployment. The API
+          # does not operate on a specific table, so it cannot be resource-scoped.
+          - Effect: Allow
+            Action:
+              - dynamodb:ListTables
+            Resource: '*'
+
+  CampaignListKMSPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Allows CampaignList Lambda to decrypt with KMS keys
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - kms:Decrypt
+              - kms:DescribeKey
+            Resource:
+              - !Ref LambdaKMSKeyArn
+              - !GetAtt DynamoDBKMSKey.Arn
+          # Renaming a campaign writes to the encrypted campaign registry, and DynamoDB
+          # needs to wrap a data key to do that. Reading alone does not require these, so
+          # they are scoped to this stack's DynamoDB CMK and to use through DynamoDB.
+          - Effect: Allow
+            Action:
+              - kms:Encrypt
+              - kms:GenerateDataKey
+            Resource: !GetAtt DynamoDBKMSKey.Arn
+            Condition:
+              StringEquals:
+                kms:ViaService: !Sub dynamodb.${AWS::Region}.amazonaws.com
+          # Tracking tables created by earlier deployments are encrypted with that
+          # deployment's own CMK, whose id this stack cannot know. Without this the campaign
+          # list can list those tables but never read them: DynamoDB fails the decrypt and
+          # the campaign silently appears to have no data at all.
+          #
+          # Every deployment of this system creates its DynamoDB key with the alias
+          # <stackname>-dynamodb, and the stack name always ends in '-email', so the alias
+          # pattern below identifies this system's keys across deployments while excluding
+          # unrelated keys in the account.
+          #
+          # Narrowed three ways: to KMS keys in this account and Region, to keys carrying
+          # one of this system's aliases, and to use through DynamoDB on this role's behalf.
+          # The DynamoDB policy above independently limits which tables that covers.
+          #
+          # Note that aliases are mutable, so this trusts whoever can manage KMS aliases in
+          # this account not to point a matching alias at an unrelated key. Replace this
+          # statement with explicit key ARNs if that assumption does not hold for you.
+          #
+          # Encrypt and GenerateDataKey are included so that a campaign recorded by an
+          # earlier deployment can still be renamed: its registry is encrypted with that
+          # deployment's own CMK, which this stack cannot name. They add no trust beyond the
+          # Decrypt already granted here under the identical condition.
+          - Effect: Allow
+            Action:
+              - kms:Decrypt
+              - kms:DescribeKey
+              - kms:Encrypt
+              - kms:GenerateDataKey
+            Resource: !Sub arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*
+            Condition:
+              ForAnyValue:StringLike:
+                kms:ResourceAliases: alias/*-email-dynamodb
+              StringEquals:
+                kms:ViaService: !Sub dynamodb.${AWS::Region}.amazonaws.com
+
+  CampaignListDLQPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Allows CampaignList Lambda to send messages to the dead letter queue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - sqs:SendMessage
+            Resource: !GetAtt LambdaDeadLetterQueue.Arn
+
+  CampaignListRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - !Ref CampaignListStepFunctionsPolicy
+        - !Ref CampaignListDynamoDBPolicy
+        - !Ref CampaignListKMSPolicy
+        - !Ref CampaignListDLQPolicy
+        - !Ref CampaignRegistryReadPolicy
+        - !Ref CampaignRegistryNameWritePolicy
+
+  CampaignListLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-CampaignList
+      Runtime: python3.13
+      Handler: index.lambda_handler
+      Role: !GetAtt CampaignListRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      KmsKeyArn: !Ref LambdaKMSKeyArn
+      ReservedConcurrentExecutions: 5
+      DeadLetterConfig:
+        TargetArn: !GetAtt LambdaDeadLetterQueue.Arn
+      Environment:
+        Variables:
+          LOG_LEVEL: !Ref LogLevel
+          STATE_MACHINE_ARN: !Ref CampaignInitiatorStateMachine
+          ALLOWED_ORIGIN: !Ref AllowedOrigin
+          CAMPAIGN_REGISTRY_TABLE: !Ref CampaignRegistry
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import logging
+          import decimal
+          import re
+          from datetime import datetime, timezone
+
+          import boto3
+
+          logger = logging.getLogger()
+          logger.setLevel(getattr(logging, os.environ.get('LOG_LEVEL', 'WARN').upper(), logging.WARNING))
+
+          STATE_MACHINE_ARN = os.environ.get('STATE_MACHINE_ARN', '')
+          CORS_ORIGIN = os.environ.get('ALLOWED_ORIGIN', 'NONE')
+
+          CAMPAIGN_REGISTRY_TABLE = os.environ.get('CAMPAIGN_REGISTRY_TABLE', '')
+
+          EXECUTION_STATUSES = ['RUNNING', 'SUCCEEDED', 'FAILED', 'TIMED_OUT', 'ABORTED']
+          EXECUTION_NAME_PREFIX = 'Campaign-'
+
+          # Per-campaign tracking tables outlive Step Functions execution history, so they
+          # are used to recover campaigns that the state machine no longer knows about.
+          BATCH_TABLE_PREFIX = 'email-batch-tracking-'
+          RECIPIENT_TABLE_PREFIX = 'email-recipient-tracking-'
+
+          # Registries are discovered by prefix rather than read from a single configured
+          # name, so campaigns recorded by earlier deployments remain visible.
+          REGISTRY_TABLE_PREFIX = 'email-campaign-registry-'
+
+          # Bound the work done per request so the 30s Lambda timeout is not exceeded.
+          MAX_EXECUTIONS_PER_STATUS = 500
+
+          # Running campaigns are the only ones needing a live recipient count, and there are
+          # normally very few. Capped so a backlog cannot turn the list into many scans.
+          MAX_RUNNING_COUNT_LOOKUPS = 10
+
+          CORS_HEADERS = {
+              'Access-Control-Allow-Origin': CORS_ORIGIN,
+              'Access-Control-Allow-Headers': 'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token',
+              'Content-Type': 'application/json',
+          }
+
+          class DecimalEncoder(json.JSONEncoder):
+              def default(self, obj):
+                  if isinstance(obj, decimal.Decimal):
+                      return int(obj) if obj % 1 == 0 else float(obj)
+                  return super().default(obj)
+
+          def lambda_handler(event, context):
+              http_method = (event.get('httpMethod') or 'GET').upper()
+              path_params = event.get('pathParameters') or {}
+              campaign_id = path_params.get('campaignId')
+
+              if campaign_id and http_method in ('PUT', 'PATCH'):
+                  return update_campaign_name(campaign_id, event)
+              if campaign_id:
+                  return get_campaign_detail(campaign_id, event)
+              return list_campaigns()
+
+          def list_campaigns():
+              """List all campaigns by combining three sources.
+
+              1. The campaign registry. Durable metadata and last known status for every
+                 campaign ever recorded, including registries left by earlier deployments.
+              2. Step Functions executions for the CURRENT state machine. Authoritative for
+                 status and timing, but only covers the last 90 days of this deployment.
+              3. Surviving per-campaign tracking tables. Recovers campaigns that predate the
+                 registry, identified purely from the table name.
+
+              Source 2 wins on status and timing because it is the only real-time view.
+              Source 1 supplies everything descriptive. Source 3 is the last resort.
+
+              Cost note: this performs a fixed number of API calls regardless of how many
+              campaigns exist. It deliberately makes no DescribeExecution call per campaign,
+              which is what the metadata used to require on every 30 second refresh.
+              """
+              try:
+                  # A single ListTables pass serves both discovery needs.
+                  registry_tables, archived_ids = _discover_tables()
+
+                  registry = _load_registry(registry_tables)
+                  live = _list_live_executions()
+
+                  campaign_ids = set(registry) | set(live) | archived_ids
+                  campaigns = [
+                      _merge_campaign(campaign_id, registry.get(campaign_id), live.get(campaign_id))
+                      for campaign_id in campaign_ids
+                  ]
+
+                  _fill_missing_recipient_counts(campaigns, set(live))
+
+                  # Sort by start time descending
+                  campaigns.sort(key=lambda c: c.get('startTime', ''), reverse=True)
+
+                  return _response(200, {'campaigns': campaigns})
+
+              except Exception as e:
+                  logger.error(f'Error listing campaigns: {e}', exc_info=True)
+                  return _response(500, {'error': str(e)})
+
+          def _discover_tables():
+              """One ListTables pass collecting campaign registries and archived campaign ids.
+
+              Archived ids come straight from the tracking table names
+              (email-batch-tracking-<campaignId>), so no table reads are needed to enumerate
+              past campaigns.
+              """
+              dynamodb = boto3.client('dynamodb')
+              registry_tables = []
+              archived_ids = set()
+              start_table = None
+
+              while True:
+                  kwargs = {'Limit': 100}
+                  if start_table:
+                      kwargs['ExclusiveStartTableName'] = start_table
+                  resp = dynamodb.list_tables(**kwargs)
+
+                  for table_name in resp.get('TableNames', []):
+                      if table_name.startswith(REGISTRY_TABLE_PREFIX):
+                          registry_tables.append(table_name)
+                      elif table_name.startswith(BATCH_TABLE_PREFIX):
+                          campaign_id = table_name[len(BATCH_TABLE_PREFIX):]
+                          if campaign_id:
+                              archived_ids.add(campaign_id)
+
+                  start_table = resp.get('LastEvaluatedTableName')
+                  if not start_table:
+                      break
+
+              return registry_tables, archived_ids
+
+          def _load_registry(registry_tables):
+              """Campaign metadata from every discovered registry, keyed by campaign id.
+
+              Registries belonging to earlier deployments are included so that redeploying
+              under a new stack name does not hide past campaigns. This deployment's own
+              registry is read last so it wins any conflict.
+              """
+              ordered = sorted(registry_tables, key=lambda name: name == CAMPAIGN_REGISTRY_TABLE)
+              dynamodb = boto3.resource('dynamodb')
+              registry = {}
+
+              for table_name in ordered:
+                  try:
+                      table = dynamodb.Table(table_name)
+                      kwargs = {}
+                      while True:
+                          resp = table.scan(**kwargs)
+                          for item in resp.get('Items', []):
+                              campaign_id = item.get('CampaignId')
+                              if campaign_id:
+                                  registry[campaign_id] = item
+                          if 'LastEvaluatedKey' not in resp:
+                              break
+                          kwargs['ExclusiveStartKey'] = resp['LastEvaluatedKey']
+                  except Exception as e:
+                      # A missing or unreadable registry must not break the list.
+                      logger.warning(f'Could not read campaign registry {table_name}: {e}')
+
+              logger.info(f'Loaded {len(registry)} campaigns from {len(ordered)} registry table(s)')
+              return registry
+
+          def _list_live_executions():
+              """Current execution keyed by campaign id, for the active state machine.
+
+              Only ListExecutions is called. The DescribeExecution that used to run once per
+              campaign is gone: that metadata now comes from the registry instead.
+              """
+              sfn = boto3.client('stepfunctions')
+              live = {}
+
+              for status in EXECUTION_STATUSES:
+                  try:
+                      next_token = None
+                      fetched = 0
+                      while fetched < MAX_EXECUTIONS_PER_STATUS:
+                          kwargs = {
+                              'stateMachineArn': STATE_MACHINE_ARN,
+                              'statusFilter': status,
+                              'maxResults': 100,
+                          }
+                          if next_token:
+                              kwargs['nextToken'] = next_token
+                          resp = sfn.list_executions(**kwargs)
+                          executions = resp.get('executions', [])
+                          for ex in executions:
+                              campaign_id = _campaign_id_from_execution_name(ex.get('name', ''))
+                              if campaign_id:
+                                  live[campaign_id] = ex
+                          fetched += len(executions)
+                          next_token = resp.get('nextToken')
+                          if not next_token:
+                              break
+                  except Exception as e:
+                      logger.warning(f'Error listing {status} executions: {e}')
+
+              return live
+
+          def _campaign_id_from_execution_name(name):
+              """Campaign id encoded in an execution name ('Campaign-<campaignId>')."""
+              if name.startswith(EXECUTION_NAME_PREFIX):
+                  return name[len(EXECUTION_NAME_PREFIX):]
+              return name
+
+          def _merge_campaign(campaign_id, entry, execution):
+              """Combine a registry row and a live execution into one campaign summary.
+
+              The live execution owns status and timing. The registry owns descriptive
+              metadata and the last known status for campaigns Step Functions has forgotten.
+              Anything still unknown is derived from the campaign id.
+              """
+              entry = entry or {}
+
+              campaign = {
+                  'campaignId': campaign_id,
+                  'campaignName': entry.get('CampaignName') or campaign_id,
+                  # Optional user-supplied label. Left empty rather than defaulted to the
+                  # campaign id so the UI can tell a named campaign from an unnamed one.
+                  'displayName': entry.get('DisplayName') or '',
+                  'templateName': entry.get('TemplateName') or '',
+                  'totalRecipients': _as_int(entry.get('TotalRecipients')),
+                  'startTime': entry.get('StartTime') or _start_time_from_campaign_id(campaign_id),
+                  'endTime': entry.get('EndTime') or '',
+                  'status': entry.get('Status') or 'ARCHIVED',
+              }
+
+              if execution:
+                  campaign['status'] = execution.get('status') or campaign['status']
+                  campaign['startTime'] = _iso_utc(execution.get('startDate')) or campaign['startTime']
+                  campaign['endTime'] = _iso_utc(execution.get('stopDate')) or campaign['endTime']
+              elif not entry:
+                  # Known only from a surviving tracking table: no metadata is recoverable.
+                  campaign['archived'] = True
+
+              return campaign
+
+          def _fill_missing_recipient_counts(campaigns, live_ids):
+              """Total recipients for campaigns the registry has no count for yet.
+
+              Limited to campaigns Step Functions still knows about. Those are bounded by the
+              90 day history window, and covers two cases: campaigns still running, and
+              campaigns that finished before the registry existed to record their totals.
+
+              Archived campaigns are deliberately excluded. There can be a great many of them
+              and their tracking tables are usually empty after TTL, so scanning them would
+              add cost on every refresh for no benefit. Their counts come from the detail view.
+              """
+              pending = [
+                  c for c in campaigns
+                  if c['campaignId'] in live_ids and not c.get('totalRecipients')
+              ]
+              if not pending:
+                  return
+
+              dynamodb = boto3.resource('dynamodb')
+              for campaign in pending[:MAX_RUNNING_COUNT_LOOKUPS]:
+                  try:
+                      table = dynamodb.Table(f"{BATCH_TABLE_PREFIX}{campaign['campaignId']}")
+                      resp = table.scan(ProjectionExpression='RecipientCount')
+                      campaign['totalRecipients'] = sum(
+                          _as_int(item.get('RecipientCount')) for item in resp.get('Items', [])
+                      )
+                  except Exception as e:
+                      _log_table_read_failure(f"{BATCH_TABLE_PREFIX}{campaign['campaignId']}", e)
+
+          def _as_int(value):
+              """Coerce a DynamoDB number or string to int, 0 when absent or unparseable."""
+              if value is None:
+                  return 0
+              try:
+                  return int(value)
+              except (TypeError, ValueError):
+                  return 0
+
+          def _log_table_read_failure(table_name, exc):
+              """Log a failed tracking table read at a level that matches its cause.
+
+              A missing table is expected for campaigns that never got past setup, so that
+              stays quiet. Anything else - most importantly AccessDenied from a KMS key
+              belonging to an earlier deployment - is a real fault that silently empties a
+              campaign's statistics, so it must be visible at the default log level.
+              """
+              code = ''
+              response = getattr(exc, 'response', None)
+              if isinstance(response, dict):
+                  code = (response.get('Error') or {}).get('Code', '')
+
+              if code == 'ResourceNotFoundException':
+                  logger.info(f'Tracking table {table_name} does not exist')
+              else:
+                  logger.warning(f'Could not read tracking table {table_name}: {code or type(exc).__name__}: {exc}')
+
+          def _load_json(raw):
+              """Parse a JSON payload defensively, returning {} on anything unexpected."""
+              if not raw:
+                  return {}
+              if isinstance(raw, dict):
+                  return raw
+              try:
+                  parsed = json.loads(raw)
+              except (ValueError, TypeError):
+                  return {}
+              return parsed if isinstance(parsed, dict) else {}
+
+          def _locate_registry_entry(campaign_id):
+              """(table_name, row) for the registry holding this campaign, else (None, None).
+
+              Tries this deployment's registry first with a direct GetItem, which is the
+              common case and avoids a discovery pass. Only on a miss does it search
+              registries left behind by earlier deployments.
+
+              The table name is returned as well as the row so that an edit can be written
+              back to whichever registry the campaign actually lives in, rather than
+              silently creating a second row for it in this deployment's registry.
+              """
+              dynamodb = boto3.resource('dynamodb')
+
+              if CAMPAIGN_REGISTRY_TABLE:
+                  try:
+                      resp = dynamodb.Table(CAMPAIGN_REGISTRY_TABLE).get_item(
+                          Key={'CampaignId': campaign_id}
+                      )
+                      if resp.get('Item'):
+                          return CAMPAIGN_REGISTRY_TABLE, resp['Item']
+                  except Exception as e:
+                      logger.info(f'Could not read registry {CAMPAIGN_REGISTRY_TABLE}: {e}')
+
+              try:
+                  registry_tables, _ = _discover_tables()
+              except Exception as e:
+                  logger.warning(f'Could not discover campaign registries: {e}')
+                  return None, None
+
+              for table_name in registry_tables:
+                  if table_name == CAMPAIGN_REGISTRY_TABLE:
+                      continue
+                  try:
+                      resp = dynamodb.Table(table_name).get_item(Key={'CampaignId': campaign_id})
+                      if resp.get('Item'):
+                          return table_name, resp['Item']
+                  except Exception as e:
+                      logger.info(f'Could not read registry {table_name}: {e}')
+
+              return None, None
+
+          def _registry_entry(campaign_id):
+              """Registry row for a single campaign, or None if it was never recorded."""
+              return _locate_registry_entry(campaign_id)[1]
+
+          def update_campaign_name(campaign_id, event):
+              """Set or clear the optional user-supplied name for one campaign.
+
+              Only the DisplayName attribute is written. CampaignId is the key and is never
+              touched, so every table name, S3 key and execution name derived from it stay
+              exactly as they were. Renaming is purely cosmetic and safe at any point in a
+              campaign's life, including while it is still sending.
+              """
+              try:
+                  body = event.get('body')
+                  if isinstance(body, str):
+                      body = json.loads(body or '{}')
+                  if not isinstance(body, dict):
+                      raise ValueError('body must be a JSON object')
+              except (ValueError, TypeError):
+                  return _response(400, {'error': 'Request body must be valid JSON.'})
+
+              display_name = str(body.get('displayName') or '').strip()
+
+              # Mirrors the validation the campaign initiator applies. Free text is allowed
+              # because this value is only ever stored and displayed, never used to build an
+              # id, a table name or an S3 key. An empty value clears the name.
+              if len(display_name) > 200 or re.search(r'[\x00-\x1f\x7f]', display_name):
+                  return _response(400, {
+                      'error': 'Invalid campaign name. Maximum 200 characters, no control characters.'
+                  })
+
+              table_name, entry = _locate_registry_entry(campaign_id)
+
+              # No registry row means the campaign predates the registry or lost its write.
+              # It is still renameable provided it genuinely exists, which a surviving
+              # tracking table confirms; the update then creates the row. Without this check
+              # any arbitrary id could be used to write junk rows into the registry.
+              if not entry:
+                  if not _tracking_table_exists(boto3.resource('dynamodb'), campaign_id):
+                      return _response(404, {'error': f'Campaign {campaign_id} not found'})
+                  if not CAMPAIGN_REGISTRY_TABLE:
+                      return _response(500, {'error': 'Campaign registry is not configured.'})
+                  table_name = CAMPAIGN_REGISTRY_TABLE
+
+              try:
+                  boto3.resource('dynamodb').Table(table_name).update_item(
+                      Key={'CampaignId': campaign_id},
+                      UpdateExpression='SET #n = :n',
+                      ExpressionAttributeNames={'#n': 'DisplayName'},
+                      ExpressionAttributeValues={':n': display_name},
+                  )
+              except Exception as e:
+                  logger.error(f'Could not update name for campaign {campaign_id}: {e}')
+                  return _response(500, {'error': 'Could not update the campaign name.'})
+
+              logger.info(f'Campaign {campaign_id} name updated in {table_name}')
+              return _response(200, {'campaignId': campaign_id, 'displayName': display_name})
+
+          def _archived_campaign_summary(campaign_id):
+              """Build a campaign summary for a campaign with no execution history."""
+              return {
+                  'campaignId': campaign_id,
+                  'campaignName': campaign_id,
+                  'displayName': '',
+                  'status': 'ARCHIVED',
+                  'templateName': '',
+                  'totalRecipients': 0,
+                  'startTime': _start_time_from_campaign_id(campaign_id),
+                  'endTime': '',
+                  'archived': True,
+              }
+
+          def _tracking_table_exists(dynamodb, campaign_id):
+              """True if either tracking table exists for this campaign id.
+
+              Guards the archived detail fallback so that unknown or malformed campaign ids
+              still return 404 rather than an empty campaign.
+              """
+              client = dynamodb.meta.client
+              for prefix in (BATCH_TABLE_PREFIX, RECIPIENT_TABLE_PREFIX):
+                  try:
+                      client.describe_table(TableName=f'{prefix}{campaign_id}')
+                      return True
+                  except Exception:
+                      continue
+              return False
+
+          def _start_time_from_campaign_id(campaign_id):
+              """Recover an ISO 8601 start time from a campaign id.
+
+              Ids are shaped 'campaign-<epoch_ms>-<YYYYMMDDHHMMSS>'. The epoch component is
+              preferred because it is unambiguously UTC. Returns '' if neither is parseable,
+              which sorts the campaign to the bottom of the list rather than failing.
+              """
+              parts = campaign_id.split('-')
+
+              for part in parts:
+                  if part.isdigit() and len(part) == 13:
+                      try:
+                          return datetime.fromtimestamp(int(part) / 1000, tz=timezone.utc).isoformat()
+                      except (ValueError, OSError, OverflowError):
+                          pass
+
+              for part in parts:
+                  if part.isdigit() and len(part) == 14:
+                      try:
+                          return datetime.strptime(part, '%Y%m%d%H%M%S').replace(tzinfo=timezone.utc).isoformat()
+                      except ValueError:
+                          pass
+
+              return ''
+
+          def get_campaign_detail(campaign_id, event):
+              """Get detailed info for a specific campaign including batch and recipient stats."""
+              sfn = boto3.client('stepfunctions')
+              dynamodb = boto3.resource('dynamodb')
+
+              # Parse search query parameter early so it's always defined
+              query_params = event.get('queryStringParameters') or {}
+              search_email = (query_params.get('search') or '').strip().lower()
+
+              try:
+                  # Find the execution by name pattern
+                  execution = None
+                  for status in EXECUTION_STATUSES:
+                      try:
+                          resp = sfn.list_executions(
+                              stateMachineArn=STATE_MACHINE_ARN,
+                              statusFilter=status,
+                              maxResults=100,
+                          )
+                          for ex in resp.get('executions', []):
+                              if campaign_id in ex.get('name', ''):
+                                  execution = ex
+                                  break
+                      except Exception:
+                          pass
+                      if execution:
+                          break
+
+                  if execution:
+                      # A single DescribeExecution supplies both the input payload and the
+                      # output, which is where the final recipient count lives.
+                      detail = sfn.describe_execution(executionArn=execution['executionArn'])
+                      input_data = _load_json(detail.get('input'))
+                      output_data = _load_json(detail.get('output'))
+
+                      campaign = _merge_campaign(campaign_id, _registry_entry(campaign_id), execution)
+                      campaign['campaignName'] = input_data.get('campaignName') or campaign['campaignName']
+                      # The registry owns displayName, because that is where edits are
+                      # written. The execution input only carries the name the campaign was
+                      # started with, so it is a fallback for campaigns whose registry write
+                      # failed - it must never shadow a name edited later.
+                      if not campaign.get('displayName'):
+                          campaign['displayName'] = str(input_data.get('displayName') or '').strip()
+                      campaign['templateName'] = input_data.get('templateName') or campaign['templateName']
+                      campaign['senderEmail'] = input_data.get('senderEmail', '')
+                      campaign['senderName'] = input_data.get('senderName', '')
+                      campaign['recipientListFile'] = input_data.get('recipientListFile', '')
+                      campaign['attachmentCount'] = len(input_data.get('attachments') or [])
+
+                      extraction = output_data.get('extractionResult') or {}
+                      extracted_total = (_as_int(extraction.get('processedRecipients'))
+                                         or _as_int(extraction.get('totalRecipients')))
+                      if extracted_total:
+                          campaign['totalRecipients'] = extracted_total
+                  else:
+                      # No execution history. Either the campaign aged out of Step Functions
+                      # or it ran under a previous deployment. Prefer the registry, which
+                      # retains the metadata the execution input used to carry, and fall back
+                      # to the tracking tables for campaigns that predate the registry.
+                      entry = _registry_entry(campaign_id)
+
+                      if entry:
+                          campaign = _merge_campaign(campaign_id, entry, None)
+                          campaign['senderEmail'] = entry.get('SenderEmail') or ''
+                          campaign['senderName'] = entry.get('SenderName') or ''
+                          campaign['recipientListFile'] = entry.get('RecipientListFile') or ''
+                          campaign['attachmentCount'] = _as_int(entry.get('AttachmentCount'))
+                      else:
+                          if not _tracking_table_exists(dynamodb, campaign_id):
+                              return _response(404, {'error': f'Campaign {campaign_id} not found'})
+
+                          campaign = _archived_campaign_summary(campaign_id)
+                          campaign['senderEmail'] = ''
+                          campaign['senderName'] = ''
+                          campaign['recipientListFile'] = ''
+                          campaign['attachmentCount'] = 0
+
+                  # Try to read batch tracking table for delivery stats
+                  batch_table_name = f"email-batch-tracking-{campaign_id}"
+                  recipient_table_name = f"email-recipient-tracking-{campaign_id}"
+
+                  batches = []
+                  try:
+                      batch_table = dynamodb.Table(batch_table_name)
+                      scan_resp = batch_table.scan()
+                      batches = scan_resp.get('Items', [])
+                  except Exception as e:
+                      _log_table_read_failure(batch_table_name, e)
+
+                  recipients = []
+                  # Tracked separately from len(recipients) so an active search filter does
+                  # not make the campaign look like it had only the matching recipients.
+                  recipient_total = 0
+                  delivery_stats = {'sent': 0, 'delivered': 0, 'bounced': 0, 'complaint': 0, 'failed': 0, 'pending': 0, 'opened': 0, 'clicked': 0}
+                  try:
+                      recipient_table = dynamodb.Table(recipient_table_name)
+
+                      # Paginated scan to get ALL recipients (DynamoDB scan returns max 1MB per call)
+                      all_items = []
+                      scan_kwargs = {}
+                      while True:
+                          scan_resp = recipient_table.scan(**scan_kwargs)
+                          all_items.extend(scan_resp.get('Items', []))
+                          if 'LastEvaluatedKey' not in scan_resp:
+                              break
+                          scan_kwargs['ExclusiveStartKey'] = scan_resp['LastEvaluatedKey']
+
+                      recipient_total = len(all_items)
+
+                      # Compute delivery stats from ALL recipients
+                      for r in all_items:
+                          status = r.get('Status', 'PENDING').upper()
+                          if status == 'SENT':
+                              delivery_stats['sent'] += 1
+                          elif status == 'DELIVERED':
+                              delivery_stats['delivered'] += 1
+                          elif status in ('BOUNCED', 'BOUNCE'):
+                              delivery_stats['bounced'] += 1
+                          elif status == 'COMPLAINT':
+                              delivery_stats['complaint'] += 1
+                          elif status in ('FAILED', 'ERROR', 'REJECTED'):
+                              delivery_stats['failed'] += 1
+                          else:
+                              delivery_stats['pending'] += 1
+                          if r.get('Opened'):
+                              delivery_stats['opened'] += 1
+                          if r.get('Clicked'):
+                              delivery_stats['clicked'] += 1
+
+                      # Apply search filter if provided (case-insensitive)
+                      if search_email:
+                          recipients = [r for r in all_items if search_email in (r.get('EmailAddress', '') or '').lower()]
+                      else:
+                          recipients = all_items
+                  except Exception as e:
+                      _log_table_read_failure(recipient_table_name, e)
+
+                  campaign['batches'] = [
+                      {
+                          'batchId': b.get('BatchId', ''),
+                          'status': b.get('Status', 'UNKNOWN'),
+                          'recipientCount': b.get('RecipientCount', 0),
+                          'queuedCount': b.get('QueuedCount', 0),
+                      }
+                      for b in batches
+                  ]
+                  campaign['deliveryStats'] = delivery_stats
+                  campaign['totalRecipients'] = recipient_total or campaign.get('totalRecipients', 0)
+
+                  # When searching, return all matches; otherwise cap at 500
+                  display_recipients = recipients if search_email else recipients[:500]
+                  campaign['recipients'] = [
+                      {
+                          'email': r.get('EmailAddress', ''),
+                          'status': r.get('Status', 'PENDING'),
+                          'messageId': r.get('MessageId', ''),
+                          'sentAt': r.get('SentTimestamp', ''),
+                          'attempts': r.get('Attempts', 0),
+                          'opened': bool(r.get('Opened', False)),
+                          'clicked': bool(r.get('Clicked', False)),
+                      }
+                      for r in display_recipients
+                  ]
+                  campaign['searchActive'] = bool(search_email)
+
+                  return _response(200, campaign)
+
+              except Exception as e:
+                  logger.error(f'Error getting campaign detail: {e}', exc_info=True)
+                  return _response(500, {'error': str(e)})
+
+          def _iso_utc(value):
+              """Render a datetime as an ISO 8601 string normalised to UTC.
+
+              Campaigns are sorted by comparing these strings, so every source must use the
+              same offset. boto3 returns timestamps in the runtime's local zone, which is UTC
+              in Lambda but not necessarily elsewhere; normalising keeps the sort correct
+              either way and matches the UTC times derived from archived campaign ids.
+              """
+              if not value:
+                  return ''
+              try:
+                  if value.tzinfo is None:
+                      value = value.replace(tzinfo=timezone.utc)
+                  return value.astimezone(timezone.utc).isoformat()
+              except (AttributeError, ValueError, OSError, OverflowError):
+                  return ''
+
+          def _response(status_code, body):
+              return {
+                  'statusCode': status_code,
+                  'headers': CORS_HEADERS,
+                  'body': json.dumps(body, default=str, cls=DecimalEncoder),
+              }
+
+  ###############################
+  # Delivery Callback Pipeline (Optional — requires SES Configuration Set)
+  ###############################
+  DeliveryCallbackLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: HasConfigSet
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-DeliveryCallback
+      RetentionInDays: 14
+      KmsKeyId: !Ref CloudWatchLogsKMSKeyArn
+
+  # Add EventBridge event destination to the SES Configuration Set
+  # so delivery/bounce/complaint events are published to EventBridge
+  SESEventBridgeDestination:
+    Type: AWS::SES::ConfigurationSetEventDestination
+    Condition: HasConfigSet
+    Properties:
+      ConfigurationSetName: !Ref SESConfigurationSetName
+      EventDestination:
+        Name: !Sub ${AWS::StackName}-eventbridge-dest
+        Enabled: true
+        MatchingEventTypes:
+          - delivery
+          - bounce
+          - complaint
+          - reject
+          - open
+          - click
+        EventBridgeDestination:
+          EventBusArn: !Sub arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:event-bus/default
+
+  DeliveryCallbackDynamoDBPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: HasConfigSet
+    Properties:
+      Description: Allows DeliveryCallback Lambda to update campaign tracking tables
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - dynamodb:UpdateItem
+              - dynamodb:GetItem
+            # Dynamic campaign-specific table names require wildcard pattern
+            Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/*email-*-tracking*
+
+  DeliveryCallbackKMSPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: HasConfigSet
+    Properties:
+      Description: Allows DeliveryCallback Lambda to decrypt with KMS keys
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - kms:Decrypt
+              - kms:DescribeKey
+            Resource:
+              - !Ref LambdaKMSKeyArn
+              - !GetAtt DynamoDBKMSKey.Arn
+
+  DeliveryCallbackDLQPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: HasConfigSet
+    Properties:
+      Description: Allows DeliveryCallback Lambda to send messages to the dead letter queue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - sqs:SendMessage
+            Resource: !GetAtt LambdaDeadLetterQueue.Arn
+
+  DeliveryCallbackRole:
+    Type: AWS::IAM::Role
+    Condition: HasConfigSet
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - !Ref DeliveryCallbackDynamoDBPolicy
+        - !Ref DeliveryCallbackKMSPolicy
+        - !Ref DeliveryCallbackDLQPolicy
+
+  DeliveryCallbackLambda:
+    Type: AWS::Lambda::Function
+    Condition: HasConfigSet
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-DeliveryCallback
+      Runtime: python3.13
+      Handler: index.lambda_handler
+      Role: !GetAtt DeliveryCallbackRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      KmsKeyArn: !Ref LambdaKMSKeyArn
+      ReservedConcurrentExecutions: 10
+      DeadLetterConfig:
+        TargetArn: !GetAtt LambdaDeadLetterQueue.Arn
+      Environment:
+        Variables:
+          LOG_LEVEL: !Ref LogLevel
+          ALLOWED_ORIGIN: !Ref AllowedOrigin
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import hashlib
+          import logging
+          import boto3
+
+          logger = logging.getLogger()
+          logger.setLevel(getattr(logging, os.environ.get('LOG_LEVEL', 'WARN').upper(), logging.WARNING))
+
+          dynamodb = boto3.resource('dynamodb')
+
+          def mask_email(address):
+              """Short digest of an address, for correlating log lines without
+              writing the address itself to CloudWatch Logs."""
+              if not address:
+                  return 'unknown'
+              return 'sha256:' + hashlib.sha256(address.encode('utf-8')).hexdigest()[:12]
+
+          def lambda_handler(event, context):
+              """Process SES delivery events from EventBridge and update campaign tracking tables."""
+              # Log event type only. SES delivery events carry the recipient
+              # address in mail.destination and message headers.
+              logger.info(f"Received SES event: detail-type={event.get('detail-type', 'unknown')}")
+
+              detail = event.get('detail', {})
+              detail_type = event.get('detail-type', '')
+
+              # Map EventBridge detail-type to status
+              DETAIL_TYPE_MAP = {
+                  'Email Delivered': 'DELIVERED',
+                  'Email Bounced': 'BOUNCED',
+                  'Email Complaint Received': 'COMPLAINT',
+                  'Email Rejected': 'REJECTED',
+              }
+
+              # Engagement events — don't overwrite delivery status, set flags instead
+              ENGAGEMENT_EVENTS = {
+                  'Email Opened': 'opened',
+                  'Email Clicked': 'clicked',
+              }
+
+              # Also support legacy eventType format
+              EVENT_TYPE_MAP = {
+                  'Delivery': 'DELIVERED',
+                  'Bounce': 'BOUNCED',
+                  'Complaint': 'COMPLAINT',
+                  'Reject': 'REJECTED',
+              }
+              LEGACY_ENGAGEMENT = {
+                  'Open': 'opened',
+                  'Click': 'clicked',
+              }
+
+              engagement_flag = ENGAGEMENT_EVENTS.get(detail_type)
+              if not engagement_flag:
+                  event_type = detail.get('eventType', '')
+                  engagement_flag = LEGACY_ENGAGEMENT.get(event_type)
+
+              new_status = DETAIL_TYPE_MAP.get(detail_type)
+              if not new_status and not engagement_flag:
+                  event_type = detail.get('eventType', '')
+                  new_status = EVENT_TYPE_MAP.get(event_type)
+
+              if not new_status and not engagement_flag:
+                  logger.info(f'Skipping event: detail-type={detail_type}')
+                  return {'statusCode': 200, 'body': 'skipped'}
+
+              # Extract message tags
+              mail = detail.get('mail', {})
+              tags = mail.get('tags', {})
+
+              # Tags come as {'tagName': ['tagValue']}
+              campaign_id = _get_tag(tags, 'campaignId')
+              recipient_table_name = _get_tag(tags, 'recipientTable')
+
+              if not campaign_id or not recipient_table_name:
+                  logger.info(f'No campaign tags on message {mail.get("messageId", "unknown")}, skipping')
+                  return {'statusCode': 200, 'body': 'no campaign tags'}
+
+              # Get recipient email from the event
+              recipients = mail.get('destination', [])
+              if not recipients:
+                  logger.warning('No destination in mail event')
+                  return {'statusCode': 200, 'body': 'no destination'}
+
+              # Update each recipient in the tracking table
+              updated = 0
+              for email in recipients:
+                  try:
+                      table = dynamodb.Table(recipient_table_name)
+
+                      if engagement_flag:
+                          # Engagement event — set a flag, don't overwrite status
+                          table.update_item(
+                              Key={'EmailAddress': email},
+                              UpdateExpression='SET #flag = :val, #flagTs = :ts',
+                              ExpressionAttributeNames={
+                                  '#flag': engagement_flag.capitalize(),
+                                  '#flagTs': f'{engagement_flag.capitalize()}Timestamp',
+                              },
+                              ExpressionAttributeValues={
+                                  ':val': True,
+                                  ':ts': mail.get('timestamp', ''),
+                              },
+                              ConditionExpression='attribute_exists(EmailAddress)',
+                          )
+                          updated += 1
+                          logger.info(f'{engagement_flag} flag set for {mask_email(email)} in {recipient_table_name}')
+                          continue
+
+                      update_expr = 'SET #s = :status, DeliveryTimestamp = :ts'
+                      expr_values = {
+                          ':status': new_status,
+                          ':ts': mail.get('timestamp', ''),
+                      }
+                      expr_names = {'#s': 'Status'}
+
+                      # Add bounce details if applicable
+                      if new_status == 'BOUNCED':
+                          bounce = detail.get('bounce', {})
+                          update_expr += ', BounceType = :bt, BounceSubType = :bst'
+                          expr_values[':bt'] = bounce.get('bounceType', '')
+                          expr_values[':bst'] = bounce.get('bounceSubType', '')
+
+                      # Add complaint details if applicable
+                      if new_status == 'COMPLAINT':
+                          complaint = detail.get('complaint', {})
+                          update_expr += ', ComplaintFeedbackType = :cft'
+                          expr_values[':cft'] = complaint.get('complaintFeedbackType', '')
+
+                      table.update_item(
+                          Key={'EmailAddress': email},
+                          UpdateExpression=update_expr,
+                          ExpressionAttributeNames=expr_names,
+                          ExpressionAttributeValues=expr_values,
+                          ConditionExpression='attribute_exists(EmailAddress)',
+                      )
+                      updated += 1
+                      logger.info(f'{event_type} -> {new_status} for {mask_email(email)} in {recipient_table_name}')
+
+                  except dynamodb.meta.client.exceptions.ConditionalCheckFailedException:
+                      logger.info(f'Recipient {mask_email(email)} not found in {recipient_table_name}, skipping')
+                  except Exception as e:
+                      logger.error(f'Error updating {mask_email(email)} in {recipient_table_name}: {e}')
+
+              return {'statusCode': 200, 'body': f'updated {updated} recipients'}
+
+          def _get_tag(tags, name):
+              """Extract a tag value from SES mail tags (format: {'name': ['value']})."""
+              values = tags.get(name, [])
+              return values[0] if values else None
+
+  DeliveryCallbackEventRule:
+    Type: AWS::Events::Rule
+    Condition: HasConfigSet
+    Properties:
+      Name: !Sub ${AWS::StackName}-SES-DeliveryCallback
+      Description: Routes SES delivery, bounce, and complaint events to the callback Lambda
+      EventPattern:
+        source:
+          - aws.ses
+        detail-type:
+          - "Email Delivered"
+          - "Email Bounced"
+          - "Email Complaint Received"
+          - "Email Rejected"
+          - "Email Opened"
+          - "Email Clicked"
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt DeliveryCallbackLambda.Arn
+          Id: DeliveryCallbackTarget
+
+  DeliveryCallbackEventPermission:
+    Type: AWS::Lambda::Permission
+    Condition: HasConfigSet
+    Properties:
+      FunctionName: !Ref DeliveryCallbackLambda
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DeliveryCallbackEventRule.Arn
+
+  ###############################
+  # SES Insights Agent Proxy (Optional)
+  ###############################
+  InsightsProxyLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: HasInsightsRuntime
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-InsightsProxy
+      RetentionInDays: 14
+      KmsKeyId: !Ref CloudWatchLogsKMSKeyArn
+
+  InsightsProxyInvokePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: HasInsightsRuntime
+    Properties:
+      Description: Allows InsightsProxy Lambda to invoke Bedrock AgentCore Runtime
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - bedrock-agentcore:InvokeAgentRuntime
+            Resource:
+              - !Ref InsightsRuntimeArn
+              - !Sub "${InsightsRuntimeArn}/runtime-endpoint/DEFAULT"
+
+  InsightsProxyKMSPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: HasInsightsRuntime
+    Properties:
+      Description: Allows InsightsProxy Lambda to decrypt with KMS key
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - kms:Decrypt
+              - kms:DescribeKey
+            Resource: !Ref LambdaKMSKeyArn
+
+  InsightsProxyDLQPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: HasInsightsRuntime
+    Properties:
+      Description: Allows InsightsProxy Lambda to send messages to the dead letter queue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - sqs:SendMessage
+            Resource: !GetAtt LambdaDeadLetterQueue.Arn
+
+  InsightsProxyRole:
+    Type: AWS::IAM::Role
+    Condition: HasInsightsRuntime
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - !Ref InsightsProxyInvokePolicy
+        - !Ref InsightsProxyKMSPolicy
+        - !Ref InsightsProxyDLQPolicy
+
+  InsightsProxyLambda:
+    Type: AWS::Lambda::Function
+    Condition: HasInsightsRuntime
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-InsightsProxy
+      Runtime: python3.13
+      Handler: index.lambda_handler
+      Role: !GetAtt InsightsProxyRole.Arn
+      Timeout: 300
+      MemorySize: 512
+      KmsKeyArn: !Ref LambdaKMSKeyArn
+      ReservedConcurrentExecutions: 10
+      DeadLetterConfig:
+        TargetArn: !GetAtt LambdaDeadLetterQueue.Arn
+      Environment:
+        Variables:
+          LOG_LEVEL: !Ref LogLevel
+          INSIGHTS_RUNTIME_ARN: !Ref InsightsRuntimeArn
+          ALLOWED_ORIGIN: !Ref AllowedOrigin
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          import os
+          import re
+
+          logger = logging.getLogger()
+          logger.setLevel(getattr(logging, os.environ.get('LOG_LEVEL', 'WARN').upper(), logging.WARNING))
+
+          RUNTIME_ARN = os.environ.get('INSIGHTS_RUNTIME_ARN', '')
+          AWS_REGION = os.environ.get('AWS_REGION', 'us-east-1')
+          CORS_ORIGIN = os.environ.get('ALLOWED_ORIGIN', 'NONE')
+
+          CORS_HEADERS = {
+              'Access-Control-Allow-Origin': CORS_ORIGIN,
+              'Access-Control-Allow-Headers': 'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token',
+              'Access-Control-Allow-Methods': 'POST,OPTIONS',
+              'Content-Type': 'application/json',
+          }
+
+          def lambda_handler(event, context):
+              if not RUNTIME_ARN:
+                  return _response(503, {'error': 'Insights agent is not configured'})
+              try:
+                  body = json.loads(event.get('body', '{}'))
+              except (json.JSONDecodeError, TypeError):
+                  return _response(400, {'error': 'Invalid JSON body'})
+              prompt = body.get('prompt', '').strip()
+              if not prompt:
+                  return _response(400, {'error': 'prompt is required'})
+              session_id = body.get('sessionId', '')
+              if not session_id or len(session_id) < 33:
+                  raw = f"email-proxy-{context.aws_request_id}"
+                  session_id = raw if len(raw) >= 33 else raw + '-' + '0' * (33 - len(raw) - 1)
+              try:
+                  import boto3
+                  client = boto3.client('bedrock-agentcore', region_name=AWS_REGION)
+                  response = client.invoke_agent_runtime(
+                      agentRuntimeArn=RUNTIME_ARN,
+                      payload=json.dumps({'prompt': prompt, 'sessionId': session_id}),
+                      runtimeSessionId=session_id,
+                  )
+                  content_type = response.get('contentType', '')
+                  logger.info(f'Response contentType: {content_type}')
+                  content_lines = []
+                  events = []
+                  if 'text/event-stream' in content_type:
+                      for line in response['response'].iter_lines(chunk_size=1024):
+                          if line:
+                              decoded = line.decode('utf-8') if isinstance(line, bytes) else line
+                              if decoded.startswith('data: '):
+                                  data_str = decoded[6:]
+                                  content_lines.append(data_str)
+                                  try:
+                                      events.append(json.loads(data_str))
+                                  except json.JSONDecodeError:
+                                      pass
+                              elif decoded.startswith('data:'):
+                                  data_str = decoded[5:]
+                                  content_lines.append(data_str)
+                                  try:
+                                      events.append(json.loads(data_str))
+                                  except json.JSONDecodeError:
+                                      pass
+                  elif content_type == 'application/json':
+                      chunks = []
+                      for chunk in response.get('response', []):
+                          chunks.append(chunk.decode('utf-8') if isinstance(chunk, bytes) else str(chunk))
+                      full = ''.join(chunks)
+                      try:
+                          return _response(200, json.loads(full))
+                      except json.JSONDecodeError:
+                          return _response(200, {'output': full})
+                  else:
+                      resp_obj = response.get('response', None)
+                      if resp_obj:
+                          if hasattr(resp_obj, 'iter_lines'):
+                              parts = []
+                              for line in resp_obj.iter_lines(chunk_size=1024):
+                                  if line:
+                                      parts.append(line.decode('utf-8') if isinstance(line, bytes) else line)
+                              raw = '\n'.join(parts)
+                          elif hasattr(resp_obj, 'read'):
+                              raw = resp_obj.read()
+                              raw = raw.decode('utf-8') if isinstance(raw, bytes) else raw
+                          else:
+                              raw = str(resp_obj)
+                          try:
+                              return _response(200, json.loads(raw))
+                          except json.JSONDecodeError:
+                              return _response(200, {'output': raw})
+                  # Post-process: extract image markers from text events
+                  img_pattern = re.compile(r'__IMG_BASE64_START__(.+?)__IMG_BASE64_END__', re.DOTALL)
+                  final_events = []
+                  for evt in events:
+                      if evt.get('type') == 'assistant_delta':
+                          txt = evt.get('data', {}).get('text', '')
+                          if '__IMG_BASE64_START__' in txt:
+                              for m in img_pattern.finditer(txt):
+                                  final_events.append({'type': 'image', 'data': {'base64': m.group(1).strip()}})
+                              cleaned = img_pattern.sub('', txt).strip()
+                              if cleaned:
+                                  evt['data']['text'] = cleaned
+                                  final_events.append(evt)
+                          else:
+                              final_events.append(evt)
+                      else:
+                          raw_str = json.dumps(evt)
+                          if '__IMG_BASE64_START__' in raw_str:
+                              for m in img_pattern.finditer(raw_str):
+                                  final_events.append({'type': 'image', 'data': {'base64': m.group(1).strip()}})
+                          final_events.append(evt)
+                  if final_events:
+                      return _response(200, final_events)
+                  elif content_lines:
+                      return _response(200, {'output': '\n'.join(content_lines)})
+                  else:
+                      return _response(200, {'output': ''})
+              except Exception as e:
+                  logger.error(f'Error invoking AgentCore Runtime: {e}', exc_info=True)
+                  return _response(502, {'error': f'Agent invocation failed: {str(e)}'})
+
+          def _response(status_code, body):
+              return {
+                  'statusCode': status_code,
+                  'headers': CORS_HEADERS,
+                  'body': json.dumps(body, default=str),
+              }
+
+  InsightsProxyPermission:
+    Type: AWS::Lambda::Permission
+    Condition: HasInsightsRuntime
+    Properties:
+      FunctionName: !Ref InsightsProxyLambda
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${EmailDistributionAPI}/*/*"
+
+  InsightsApiResource:
+    Type: AWS::ApiGateway::Resource
+    Condition: HasInsightsRuntime
+    Properties:
+      RestApiId: !Ref EmailDistributionAPI
+      ParentId: !GetAtt EmailDistributionAPI.RootResourceId
+      PathPart: insights
+
+  InsightsApiMethodPost:
+    Type: AWS::ApiGateway::Method
+    Condition: HasInsightsRuntime
+    Properties:
+      RestApiId: !Ref EmailDistributionAPI
+      ResourceId: !Ref InsightsApiResource
+      HttpMethod: POST
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref InsightsCognitoAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${InsightsProxyLambda.Arn}/invocations"
+
+  InsightsApiMethodOptions:
+    Type: AWS::ApiGateway::Method
+    Condition: HasInsightsRuntime
+    Properties:
+      RestApiId: !Ref EmailDistributionAPI
+      ResourceId: !Ref InsightsApiResource
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+              method.response.header.Access-Control-Allow-Methods: "'POST,OPTIONS'"
+              method.response.header.Access-Control-Allow-Origin: !Sub "'${AllowedOrigin}'"
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Headers: true
+            method.response.header.Access-Control-Allow-Methods: true
+            method.response.header.Access-Control-Allow-Origin: true
+
+  InsightsCognitoAuthorizer:
+    Type: AWS::ApiGateway::Authorizer
+    Condition: HasInsightsRuntime
+    Properties:
+      Name: InsightsCognitoAuthorizer
+      Type: COGNITO_USER_POOLS
+      RestApiId: !Ref EmailDistributionAPI
+      IdentitySource: method.request.header.Authorization
+      ProviderARNs:
+        - !Sub "arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/${CognitoUserPoolId}"
 
 Outputs:
   AccessLogsBucket:

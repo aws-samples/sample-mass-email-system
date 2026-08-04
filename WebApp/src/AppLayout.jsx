@@ -14,7 +14,11 @@ import EmailContent from './EmailContent';
 import MassEmail from './MassEmail';
 import ManageTemplates from './ManageTemplates';
 import ManageRecipients from './ManageRecipients';
+import CampaignMonitor from './CampaignMonitor';
+import SendingInsights from './SendingInsights';
 import AWS_Dark_Logo from './images/AWS_Dark.png';
+import { VERSION_INFO, formatBuildDate } from './version';
+import { INSIGHTS_ENABLED } from './aws-config';
 
 applyMode(Mode.Dark);
 
@@ -25,7 +29,6 @@ function Layout() {
   const [navigationOpen, setNavigationOpen] = useState(true);
   const [toolsOpen, setToolsOpen] = useState(true);
   const [mode, setMode] = useState("Dark");
-
 
   useEffect(() => {
     async function fetchUsername() {
@@ -38,9 +41,6 @@ function Layout() {
     }
     fetchUsername();
   }, []);
-
-
-
 
   async function handleSignOut() {
     try {
@@ -59,6 +59,10 @@ function Layout() {
         return <ManageTemplates />;
       case 'managerecipients':
         return <ManageRecipients />;
+      case 'monitor':
+        return <CampaignMonitor />;
+      case 'insights':
+        return INSIGHTS_ENABLED ? <SendingInsights /> : <EmailContent />;
       case 'adhoc':
       default:
         return <EmailContent />;
@@ -107,7 +111,6 @@ function Layout() {
                description: email,
             iconName: "user-profile",
             items: [
-              { id: "documents", text: "Document History" },
               { id: "signout", text: "Sign out"}
             ],
             onItemClick: ({ detail }) => {
@@ -131,8 +134,10 @@ function Layout() {
             }}
             items={[{ type: 'link', text: `Ad Hoc Email`, href: `adhoc` },
               { type: 'link', text: `Mass Email`, href: `mass` },
+              { type: 'link', text: `Campaign Monitor`, href: `monitor` },
               { type: 'link', text: `Manage Templates`, href: `managetemplates` },
-              { type: 'link', text: `Manage Recipients`, href: `managerecipients` }
+              { type: 'link', text: `Manage Recipients`, href: `managerecipients` },
+              ...(INSIGHTS_ENABLED ? [{ type: 'divider' }, { type: 'link', text: `AI Sending Insights`, href: `insights` }] : [])
             ]}
             activeHref={activeHref}
             onFollow={event => {
@@ -147,7 +152,23 @@ function Layout() {
         }
         toolsOpen={toolsOpen}
         onToolsChange={({ detail }) => setToolsOpen(detail.open)}
-        content={renderContent()}
+        content={
+          <div style={{ minHeight: 'calc(100vh - 120px)', display: 'flex', flexDirection: 'column' }}>
+            <div style={{ flex: 1 }}>
+              {renderContent()}
+            </div>
+            <div style={{ 
+              borderTop: '1px solid #414d5c',
+              padding: '12px 20px',
+              textAlign: 'center',
+              fontSize: '12px',
+              color: '#9ba7b6',
+              marginTop: '20px'
+            }}>
+              Mass Email System v{VERSION_INFO.version} • Build: {VERSION_INFO.gitCommit} • {formatBuildDate()}
+            </div>
+          </div>
+        }
       />
     </I18nProvider>
     </div>

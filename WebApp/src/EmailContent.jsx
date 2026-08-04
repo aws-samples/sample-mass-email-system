@@ -4,8 +4,10 @@ import { CredentialsContext } from './SessionContext';
 import { config } from './aws-config';
 import { API_BASE_URL } from './aws-config';
 import { makeAuthenticatedRequest } from './cognitoApiUtils';
+import { validateEmailList } from './utils/validation';
 import QuillEditor from './QuillEditor';
 import SafeHtml from './SafeHtml';
+import { sanitizeHtml, sanitizeEmailHtml } from './sanitize';
 import {
   Button,
   Container,
@@ -17,7 +19,8 @@ import {
   Input,
   Select,
   Flashbar,
-  FileUpload
+  FileUpload,
+  Box
 } from '@cloudscape-design/components';
 
 
@@ -39,6 +42,9 @@ function EmailContent() {
   const [notifications, setNotifications] = useState([]);
   const [originalHtmlContent, setOriginalHtmlContent] = useState('');
   const [isHtmlFileUploaded, setIsHtmlFileUploaded] = useState(false);
+  const [recipientError, setRecipientError] = useState('');
+  const [firstName, setFirstName] = useState('');
+  const [lastName, setLastName] = useState('');
   const credentials = useContext(CredentialsContext);
 
   // Initialize user details and load verified emails
@@ -131,20 +137,9 @@ function EmailContent() {
   const handleSubmit = async () => {
     if (!recipients || !subject || (!htmlContent && !textContent) || !fromEmail.value) return;
     
-    // Validate email addresses
-    const recipientList = recipients.split(',').map(email => email.trim()).filter(Boolean);
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    const invalidEmails = recipientList.filter(email => !emailRegex.test(email));
-    
-    if (recipientList.length === 0) {
-      setNotifications([{
-        type: 'error',
-        content: 'Please enter at least one recipient email address.',
-        dismissible: true,
-        onDismiss: () => setNotifications([])
-      }]);
-      return;
-    }
+    // Validate recipients
+    const recipientList = recipients.split(',').map(email => email.trim()).filter(email => email);
+    const { validEmails, invalidEmails } = validateEmailList(recipientList);
     
     if (invalidEmails.length > 0) {
       setNotifications([{
@@ -153,17 +148,41 @@ function EmailContent() {
         dismissible: true,
         onDismiss: () => setNotifications([])
       }]);
+      setRecipientError(`${invalidEmails.length} invalid email(s)`);
       return;
     }
     
+    if (validEmails.length === 0) {
+      setNotifications([{
+        type: 'error',
+        content: 'Please enter at least one valid email address',
+        dismissible: true,
+        onDismiss: () => setNotifications([])
+      }]);
+      setRecipientError('No valid email addresses');
+      return;
+    }
+    
+    setRecipientError('');
     setSending(true);
     try {
-      const recipientList = recipients.split(',').map(email => email.trim()).filter(Boolean);
       const processedAttachments = await processAttachments();
+      
+      // Apply personalization to content
+      let personalizedHtml = originalHtmlContent || htmlContent || '';
+      let personalizedText = textContent || '';
+      if (firstName || lastName) {
+        personalizedHtml = personalizedHtml.replace(/\{\{firstName\}\}/g, firstName).replace(/\{\{lastName\}\}/g, lastName);
+        personalizedText = personalizedText.replace(/\{\{firstName\}\}/g, firstName).replace(/\{\{lastName\}\}/g, lastName);
+      }
+      
+      // Sanitize after personalization so both the source HTML (editor output or
+      // uploaded file) and the substituted name values are covered.
+      personalizedHtml = sanitizeEmailHtml(personalizedHtml);
       
       // Send to each recipient individually
       const results = [];
-      for (const recipient of recipientList) {
+      for (const recipient of validEmails) {
         const response = await makeAuthenticatedRequest(`${API_BASE_URL}/send-email`, {
           method: 'POST',
           body: {
@@ -171,8 +190,8 @@ function EmailContent() {
             from: fromEmail.value,
             fromName: fromName || 'Email System',
             subject: subject,
-            htmlContent: originalHtmlContent || htmlContent,
-            textContent: textContent,
+            htmlContent: personalizedHtml,
+            textContent: personalizedText,
             attachments: processedAttachments
           }
         });
@@ -192,9 +211,13 @@ function EmailContent() {
           onDismiss: () => setNotifications([])
         }]);
       } else {
+        const failedResults = results.filter(r => !r.success);
+        const errorDetails = failedResults.map(r => 
+          `${r.recipient}: ${r.result?.message || r.result?.error || 'Unknown error'}`
+        ).join('; ');
         setNotifications([{
           type: 'error',
-          content: `${successful} emails sent, ${failed} failed`,
+          content: `${successful} emails sent, ${failed} failed. ${errorDetails}`,
           dismissible: true,
           onDismiss: () => setNotifications([])
         }]);
@@ -257,10 +280,13 @@ function EmailContent() {
     setOriginalHtmlContent('');
     setTextContent('');
     setFromName('');
+    setFirstName('');
+    setLastName('');
     setAttachments([]);
     setHtmlFile([]);
     setIsHtmlFileUploaded(false);
     setSelectedTemplate({ label: 'None', value: '' });
+    setRecipientError('');
     if (verifiedEmails.length > 0) {
       setFromEmail(verifiedEmails[0]);
     }
@@ -314,13 +340,55 @@ function EmailContent() {
                   />
                 </div>
               </FormField>
-              <FormField label="Recipients" description="Enter email addresses separated by commas">
+              <FormField 
+                label="Recipients" 
+                description="Enter email addresses separated by commas"
+                errorText={recipientError}
+              >
                 <div style={{ maxWidth: '800px' }}>
                   <Input
                     value={recipients}
-                    onChange={({ detail }) => setRecipients(detail.value)}
+                    onChange={({ detail }) => {
+                      setRecipients(detail.value);
+                      setRecipientError('');
+                    }}
+                    onBlur={() => {
+                      if (recipients.trim()) {
+                        const recipientList = recipients.split(',').map(email => email.trim()).filter(email => email);
+                        const { validEmails, invalidEmails } = validateEmailList(recipientList);
+                        if (invalidEmails.length > 0) {
+                          setRecipientError(`${invalidEmails.length} invalid email(s): ${invalidEmails.slice(0, 3).join(', ')}${invalidEmails.length > 3 ? '...' : ''}`);
+                        } else if (validEmails.length > 0) {
+                          setRecipientError('');
+                        }
+                      }
+                    }}
                     placeholder="recipient@example.com, another@example.com"
+                    invalid={!!recipientError}
                   />
+                </div>
+                {recipientError && (
+                  <Box color="text-status-error" margin={{ top: 'xs' }}>
+                    {recipientError}
+                  </Box>
+                )}
+              </FormField>
+              <FormField label="Personalization (optional)" description="Used to replace {{firstName}} and {{lastName}} in templates">
+                <div style={{ maxWidth: '800px', display: 'flex', gap: '12px' }}>
+                  <div style={{ flex: 1 }}>
+                    <Input
+                      value={firstName}
+                      onChange={({ detail }) => setFirstName(detail.value)}
+                      placeholder="First name"
+                    />
+                  </div>
+                  <div style={{ flex: 1 }}>
+                    <Input
+                      value={lastName}
+                      onChange={({ detail }) => setLastName(detail.value)}
+                      placeholder="Last name"
+                    />
+                  </div>
                 </div>
               </FormField>
               <FormField label="Subject">
@@ -332,7 +400,7 @@ function EmailContent() {
                   />
                 </div>
               </FormField>
-              <FormField label="Email Attachments" description="Only specific file types allowed">
+              <FormField label="Email Attachments" description="Allowed: PDF, DOCX, TXT, PNG, JPG, JPEG (Max 10MB per file, 25MB total). Note: SES has a 40 MB total message size limit including encoding overhead.">
                 <FileUpload
                   onChange={({ detail }) => {
                     const files = detail.value;
@@ -371,7 +439,7 @@ function EmailContent() {
                   showFileThumbnail
                 />
               </FormField>
-              <FormField label="Upload HTML File" description="Upload an HTML file to populate the rich text editor">
+              <FormField label="Upload HTML File" description="Upload an HTML file to populate the rich text editor (Max 500KB)">
                 <FileUpload
                   onChange={({ detail }) => {
                     const files = detail.value;
@@ -382,16 +450,38 @@ function EmailContent() {
                       setHtmlContent('');
                     } else if (files.length > 0) {
                       const file = files[0];
+                      const MAX_HTML_SIZE = 500 * 1024; // 500KB
+                      
+                      // Check file size
+                      if (file.size > MAX_HTML_SIZE) {
+                        setNotifications([{
+                          type: 'error',
+                          content: `HTML file size (${Math.round(file.size / 1024)}KB) exceeds maximum of 500KB. Please reduce file size or remove embedded images.`,
+                          dismissible: true,
+                          onDismiss: () => setNotifications([])
+                        }]);
+                        setHtmlFile([]);
+                        return;
+                      }
+                      
                       if (file && file.type === 'text/html') {
                         const reader = new FileReader();
                         reader.onload = (event) => {
                           const rawHtmlContent = event.target.result;
-                          const sanitizedHtmlContent = sanitizeHtml(rawHtmlContent);
-                          setOriginalHtmlContent(sanitizedHtmlContent);
-                          setHtmlContent(sanitizedHtmlContent);
+                          const sanitizedContent = sanitizeHtml(rawHtmlContent);
+                          setOriginalHtmlContent(sanitizedContent);
+                          setHtmlContent(sanitizedContent);
                           setIsHtmlFileUploaded(true);
                         };
                         reader.readAsText(file);
+                      } else {
+                        setNotifications([{
+                          type: 'error',
+                          content: 'Please select a valid HTML file (.html or .htm)',
+                          dismissible: true,
+                          onDismiss: () => setNotifications([])
+                        }]);
+                        setHtmlFile([]);
                       }
                     }
                   }}
@@ -423,12 +513,14 @@ function EmailContent() {
                 )}
               </FormField>
               <FormField label="Text Content">
-                <Textarea
-                  value={textContent}
-                  onChange={({ detail }) => setTextContent(detail.value)}
-                  placeholder="Enter plain text email content..."
-                  rows={6}
-                />
+                <div style={{ minWidth: '970px' }}>
+                  <Textarea
+                    value={textContent}
+                    onChange={({ detail }) => setTextContent(detail.value)}
+                    placeholder="Enter plain text email content..."
+                    rows={6}
+                  />
+                </div>
               </FormField>
               <Button variant="primary" onClick={handleSubmit} loading={sending}>
                 Send Email

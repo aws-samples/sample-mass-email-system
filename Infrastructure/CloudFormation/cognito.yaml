@@ -2,12 +2,22 @@ AWSTemplateFormatVersion: 2010-09-09
 Parameters:
   AllowedEmailDomain:
     Type: String
+  AllowSelfRegistration:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Allow users to self-register (true) or require admin to create users (false)
   LambdaKMSKeyArn:
     Type: String
     Description: ARN of the KMS key for Lambda environment variable encryption
   CloudWatchLogsKMSKeyArn:
     Type: String
     Description: ARN of the KMS key for CloudWatch Logs encryption
+
+Conditions:
+  DisableSelfRegistration: !Equals [!Ref AllowSelfRegistration, "false"]
 
 Resources:
   PreSignUpLambdaDeadLetterQueue:
@@ -68,7 +78,10 @@ Resources:
               # It sets the user pool autoConfirmUser flag after validating the email domain
               event['response']['autoConfirmUser'] = False
           
-              print(event)
+              # Log only non-PII metadata. The pre-signup event carries the
+              # registrant's email address and other user attributes, so the
+              # full payload is never written to CloudWatch Logs.
+              print(f"PreSignUp triggered: triggerSource={event.get('triggerSource')}")
               
               # Validate event structure
               if 'request' not in event or 'userAttributes' not in event['request']:
@@ -87,15 +100,15 @@ Resources:
               if len(address) != 2 or not address[1]:
                 raise Exception("Invalid email format: malformed domain")
               
-              print(f"email address is {address}")
+              # Log the domain only. The local part identifies the individual
+              # and is the PII-bearing half of the address.
+              print(f"Validating sign-up for domain: {address[1]}")
           
-              # Validate domain
-              allowed_domain = os.environ.get("AllowedDomain")
-              if not allowed_domain:
-                raise Exception("AllowedDomain environment variable not set")
-              
-              if address[1].lower() != allowed_domain.lower():
-                raise Exception("Not an allowed email domain.")
+              # Validate domain (skip if AllowedDomain is * or empty)
+              allowed_domain = os.environ.get("AllowedDomain", "*")
+              if allowed_domain and allowed_domain != "*":
+                if address[1].lower() != allowed_domain.lower():
+                  raise Exception("Not an allowed email domain.")
                 
               return event
               
@@ -121,6 +134,12 @@ Resources:
         - email
       UsernameAttributes:
         - email
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: !If [DisableSelfRegistration, true, false]
+      EmailConfiguration:
+        EmailSendingAccount: COGNITO_DEFAULT
+      EmailVerificationMessage: "Your verification code is {####}. This code expires in 24 hours."
+      EmailVerificationSubject: "Sample Mass Email System - Verify your email"
       LambdaConfig:
         PreSignUp: !GetAtt PreSignUpLambda.Arn
 
@@ -131,6 +150,20 @@ Resources:
       UserPoolId: !Ref CognitoUserPool
       SupportedIdentityProviders:
         - COGNITO
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+      GenerateSecret: false
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
 
 Outputs:
   CognitoUserPoolId:

@@ -1,0 +1,9 @@
+email,first_name,last_name,topics
+success@simulator.amazonses.com,Success,Delivery,newsletter
+bounce@simulator.amazonses.com,Hard,Bounce,newsletter
+ooto@simulator.amazonses.com,Out,OfOffice,newsletter
+complaint@simulator.amazonses.com,Spam,Complaint,newsletter
+suppressionlist@simulator.amazonses.com,Suppression,List,newsletter
+success+test1@simulator.amazonses.com,Alice,Success,"newsletter,promotions"
+success+test2@simulator.amazonses.com,Bob,Success,updates
+bounce+test1@simulator.amazonses.com,Charlie,Bounce,newsletter

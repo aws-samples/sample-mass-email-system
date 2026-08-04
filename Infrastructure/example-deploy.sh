@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# Example deployment script for SES Mass Email System
+# Example deployment script for Mass Email System
 # Update the values below with your actual AWS resources
 
 # Required parameters - UPDATE THESE VALUES
@@ -9,14 +9,16 @@ ALLOWED_EMAIL_DOMAIN="example.com"
 
 # Optional parameters - customize as needed
 BATCH_SIZE=1000
-EMAIL_RATE_LIMIT=50
+EMAIL_RATE_LIMIT=5
 API_GATEWAY_STAGE="prod"
 API_GATEWAY_ENDPOINT_TYPE="REGIONAL"  # Options: REGIONAL, PRIVATE
 CONTACT_LIST_NAME="email-system-contacts"  # SES Contact List for subscription management
+ALLOW_SELF_REGISTRATION="true"  # Allow users to self-register (true) or require admin to create users (false)
 
-echo "Deploying SES Mass Email System with the following configuration:"
+echo "Deploying Mass Email System with the following configuration:"
 echo "  Stack Name Prefix: $STACK_NAME"
 echo "  Allowed Email Domain: $ALLOWED_EMAIL_DOMAIN"
+echo "  Allow Self-Registration: $ALLOW_SELF_REGISTRATION"
 echo "  Batch Size: $BATCH_SIZE"
 echo "  Email Rate Limit: $EMAIL_RATE_LIMIT"
 echo "  API Gateway Stage Name: $API_GATEWAY_STAGE"
@@ -36,6 +38,7 @@ echo ""
 ./deploy-email-system.sh \
   --stack-name "$STACK_NAME" \
   --allowed-email-domain "$ALLOWED_EMAIL_DOMAIN" \
+  --allow-self-registration "$ALLOW_SELF_REGISTRATION" \
   --batch-size "$BATCH_SIZE" \
   --email-rate-limit "$EMAIL_RATE_LIMIT" \
   --api-gateway-stage "$API_GATEWAY_STAGE" \

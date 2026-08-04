@@ -10,7 +10,10 @@ const useSessionRefresh = (initialCredentials, refreshInterval = 5 * 60 * 1000) 
         const session = await fetchAuthSession();
         setCredentials(session.credentials);
       } catch (err) {
-        console.error('Error refreshing session:', err);
+        // Log only the error name/message. The full error object from
+        // fetchAuthSession() carries the underlying Cognito SDK error
+        // (metadata, response), so it is not logged verbatim.
+        console.error('Error refreshing session:', err?.name, err?.message);
       }
     };
 

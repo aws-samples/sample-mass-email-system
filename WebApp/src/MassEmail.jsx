@@ -2,6 +2,7 @@ import { useState, useEffect, useContext } from 'react';
 import { CredentialsContext } from './SessionContext';
 import { API_BASE_URL } from './aws-config';
 import { makeAuthenticatedRequest } from './cognitoApiUtils';
+import { validateCampaignName, CAMPAIGN_NAME_MAX_LENGTH } from './utils/validation';
 import SafeHtml from './SafeHtml';
 import {
   Container,
@@ -20,6 +21,9 @@ import {
 } from '@cloudscape-design/components';
 
 function MassEmail() {
+  // Optional label for this campaign. Purely descriptive: the campaign is still
+  // identified everywhere by its generated campaign ID.
+  const [campaignName, setCampaignName] = useState('');
   const [subject, setSubject] = useState('');
   const [textContent, setTextContent] = useState('');
   const [htmlContent, setHtmlContent] = useState('');
@@ -36,6 +40,7 @@ function MassEmail() {
   const [selectedTopic, setSelectedTopic] = useState({ label: 'None', value: '' });
   const [topics, setTopics] = useState([]);
   const [showConfirmModal, setShowConfirmModal] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const credentials = useContext(CredentialsContext);
 
   useEffect(() => {
@@ -106,9 +111,10 @@ function MassEmail() {
     }
   };
 
-  const loadRecipientLists = async () => {
+  const loadRecipientLists = async (showSpinner = false) => {
+    if (showSpinner) setRefreshing(true);
     try {
-      const response = await makeAuthenticatedRequest(`${API_BASE_URL}/recipients-lists`);
+      const response = await makeAuthenticatedRequest(`${API_BASE_URL}/recipients-lists?lite=true`);
       const text = await response.text();
       
       let data;
@@ -117,14 +123,23 @@ function MassEmail() {
         const cleanText = text.replace(/&quot;/g, '"').replace(/&amp;/g, '&');
         data = JSON.parse(cleanText);
       } catch (parseError) {
-        console.error('Invalid JSON response:', text);
+        // Log the parse failure and the response size, never the body itself:
+        // this endpoint returns recipient list data.
+        console.error(
+          `Failed to parse recipients-lists response (${text.length} bytes):`,
+          parseError.message
+        );
         return;
       }
       
       const listOptions = [{ label: 'None', value: '' }];
       (data.files || []).forEach(file => {
+        // Extract friendly name: strip recipients- prefix and timestamp
+        const raw = file.name || '';
+        const withoutPrefix = raw.replace(/^recipients-/, '');
+        const friendlyName = withoutPrefix.replace(/-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}$/, '');
         listOptions.push({
-          label: file.name,
+          label: friendlyName || raw,
           value: file.name
         });
       });
@@ -132,7 +147,13 @@ function MassEmail() {
       setRecipientLists(listOptions);
     } catch (error) {
       console.error('Error loading recipient lists:', error);
+    } finally {
+      setRefreshing(false);
     }
+  };
+
+  const handleManualRefresh = () => {
+    loadRecipientLists(true);
   };
 
   const loadTopics = async () => {
@@ -155,7 +176,59 @@ function MassEmail() {
   };
 
   const handleSubmit = () => {
-    if (!selectedTemplate.value) return;
+    // Validate all required fields before showing confirmation
+    if (!selectedTemplate.value) {
+      setNotifications([{
+        type: 'error',
+        content: 'Please select a template',
+        dismissible: true,
+        onDismiss: () => setNotifications([])
+      }]);
+      return;
+    }
+
+    if (!selectedRecipientList.value) {
+      setNotifications([{
+        type: 'error',
+        content: 'Please select a recipient list',
+        dismissible: true,
+        onDismiss: () => setNotifications([])
+      }]);
+      return;
+    }
+
+    if (!fromEmail.value) {
+      setNotifications([{
+        type: 'error',
+        content: 'Please select a sender email',
+        dismissible: true,
+        onDismiss: () => setNotifications([])
+      }]);
+      return;
+    }
+
+    if (!senderName.trim()) {
+      setNotifications([{
+        type: 'error',
+        content: 'Please enter a sender name',
+        dismissible: true,
+        onDismiss: () => setNotifications([])
+      }]);
+      return;
+    }
+
+    // The campaign name is optional, so only its content is checked, never its presence.
+    const campaignNameError = validateCampaignName(campaignName.trim());
+    if (campaignNameError) {
+      setNotifications([{
+        type: 'error',
+        content: campaignNameError,
+        dismissible: true,
+        onDismiss: () => setNotifications([])
+      }]);
+      return;
+    }
+
     setShowConfirmModal(true);
   };
 
@@ -164,7 +237,11 @@ function MassEmail() {
     setSending(true);
     try {
       const campaignData = {
+        // Internal slug the backend derives the campaign ID from. Kept generated and
+        // opaque so that the user-supplied name below cannot affect campaign IDs.
         campaignName: `campaign-${Date.now()}`,
+        // Optional user-supplied label, stored alongside the campaign ID.
+        displayName: campaignName.trim(),
         templateName: selectedTemplate.value,
         senderEmail: fromEmail.value,
         senderName: senderName,
@@ -183,14 +260,14 @@ function MassEmail() {
       if (response.ok) {
         setNotifications([{
           type: 'success',
-          content: 'Mass email campaign started successfully!',
+          content: `Mass email campaign started successfully!${result.displayName ? ` Campaign: ${result.displayName}.` : ''} Campaign ID: ${result.campaignId || 'N/A'}. Note: individual email delivery errors (e.g., unverified recipients in SES sandbox) will be logged but not shown here.`,
           dismissible: true,
           onDismiss: () => setNotifications([])
         }]);
       } else {
         setNotifications([{
           type: 'error',
-          content: `Error starting campaign: ${result.message || 'Unknown error'}`,
+          content: `Error starting campaign: ${result.message || result.error || 'Unknown error'}`,
           dismissible: true,
           onDismiss: () => setNotifications([])
         }]);
@@ -245,6 +322,7 @@ function MassEmail() {
   };
 
   const clearFields = () => {
+    setCampaignName('');
     setSubject('');
     setTextContent('');
     setHtmlContent('');
@@ -268,15 +346,42 @@ function MassEmail() {
             variant="h1"
             description="Send emails to multiple recipients"
             actions={
-              <Button onClick={clearFields}>
-                Clear All Fields
-              </Button>
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button 
+                  iconName="refresh" 
+                  onClick={handleManualRefresh}
+                  loading={refreshing}
+                >
+                  Refresh Lists
+                </Button>
+                <Button onClick={clearFields}>
+                  Clear All Fields
+                </Button>
+              </SpaceBetween>
             }
           >
             Mass Email
           </Header>
           <Form>
             <SpaceBetween size="l">
+              <FormField
+                label={
+                  <>
+                    Campaign Name <i>- optional</i>
+                  </>
+                }
+                description="A name to help you recognise this campaign in the Campaign Monitor. The campaign still gets its own ID, and you can change or add this name later."
+                errorText={validateCampaignName(campaignName.trim())}
+                constraintText={`${campaignName.length}/${CAMPAIGN_NAME_MAX_LENGTH} characters`}
+              >
+                <div style={{ maxWidth: '800px' }}>
+                  <Input
+                    value={campaignName}
+                    onChange={({ detail }) => setCampaignName(detail.value)}
+                    placeholder="e.g. October product newsletter"
+                  />
+                </div>
+              </FormField>
               <FormField label="Recipient List" description="Select a recipient list for the campaign">
                 <div style={{ maxWidth: '800px' }}>
                   <Select
@@ -335,7 +440,7 @@ function MassEmail() {
                   />
                 </div>
               </FormField>
-              <FormField label="Email Attachments" description="Only specific file types allowed">
+              <FormField label="Email Attachments" description="Allowed: PDF, DOCX, TXT, PNG, JPG, JPEG (Max 10MB per file, 25MB total). Note: SES has a 40 MB total message size limit including encoding overhead.">
                 <FileUpload
                   onChange={({ detail }) => {
                     const files = detail.value;
@@ -422,6 +527,9 @@ function MassEmail() {
       >
         <SpaceBetween size="l">
           <p>Please review the campaign details before sending:</p>
+          <FormField label="Campaign Name">
+            <Input value={campaignName.trim() || 'Not set'} readOnly />
+          </FormField>
           <FormField label="Recipient List">
             <Input value={selectedRecipientList.label} readOnly />
           </FormField>
