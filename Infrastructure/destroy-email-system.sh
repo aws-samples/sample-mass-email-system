@@ -207,7 +207,7 @@ fi
 
 echo ""
 echo "=========================================="
-echo "SES Mass Email System - DESTROY"
+echo "Mass Email System - DESTROY"
 echo "=========================================="
 echo "Region:       $REGION"
 echo "Stack Prefix: $STACK_NAME"
@@ -239,12 +239,8 @@ fi
 
 # ==========================================
 # Define deletion order by suffix priority
-# Stacks with higher-priority suffixes get deleted first.
-# Unknown suffixes go in the middle.
-# Foundation goes last since other stacks depend on it.
 # ==========================================
 
-# Priority: lower number = deleted first
 suffix_priority() {
     local stack=$1
     case "$stack" in
@@ -282,7 +278,6 @@ for stack in "${SORTED_STACKS[@]}"; do
     echo "Step $STEP/$TOTAL: $stack"
     echo "=========================================="
 
-    # Find and empty all S3 buckets in this stack
     BUCKETS=$(find_stack_buckets "$stack")
     if [ -n "$BUCKETS" ]; then
         for bucket in $BUCKETS; do
@@ -290,8 +285,6 @@ for stack in "${SORTED_STACKS[@]}"; do
         done
     fi
 
-    # Retry loop: if deletion fails (e.g. bucket refilled between empty and delete),
-    # re-empty and retry up to 3 times
     MAX_RETRIES=3
     RETRY_COUNT=0
     while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
@@ -319,7 +312,7 @@ for stack in "${SORTED_STACKS[@]}"; do
 done
 
 # ==========================================
-# Clean up auto-created CloudWatch log groups
+# Clean up CloudWatch log groups
 # ==========================================
 echo "=========================================="
 echo "Cleaning up CloudWatch log groups"

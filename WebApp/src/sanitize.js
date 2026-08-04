@@ -26,3 +26,34 @@ const SANITIZE_CONFIG = {
 export function sanitizeHtml(html) {
   return DOMPurify.sanitize(html || '', SANITIZE_CONFIG);
 }
+
+/**
+ * True when the HTML carries document-level structure that fragment-mode
+ * sanitizing would discard (<html>, <head>, <style>, @media rules).
+ */
+function looksLikeDocument(html) {
+  return /<!doctype|<html|<head|<body|<style/i.test(html);
+}
+
+/**
+ * Sanitize HTML that is about to be persisted as an SES template.
+ *
+ * Same rules as sanitizeHtml, but preserves document structure when the
+ * input has it. Fragment mode (DOMPurify's default) drops <html>, <head>,
+ * <style> and every @media rule, which would silently strip the CSS from
+ * uploaded email templates. WHOLE_DOCUMENT keeps that markup while still
+ * removing scripts, event handlers, javascript: URIs, iframes and forms.
+ *
+ * Plain fragments (for example rich text editor output) are passed through
+ * fragment mode so they come back unwrapped and unchanged.
+ *
+ * @param {string} html - Raw HTML string to sanitize before sending
+ * @returns {string} Sanitized HTML string
+ */
+export function sanitizeEmailHtml(html) {
+  const input = html || '';
+  return DOMPurify.sanitize(input, {
+    ...SANITIZE_CONFIG,
+    WHOLE_DOCUMENT: looksLikeDocument(input),
+  });
+}

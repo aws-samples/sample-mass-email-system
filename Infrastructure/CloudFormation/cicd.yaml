@@ -19,6 +19,10 @@ Parameters:
     Type: String
     Description: S3 key for the source code zip file
     Default: reactapplication.zip
+  InsightsRuntimeArn:
+    Type: String
+    Description: ARN of the SES Insights AgentCore Runtime (empty to disable)
+    Default: ""
   UniqueSuffix:
     Type: String
     Description: 'Deterministic hash suffix for S3 bucket names (avoids exposing AWS account ID)'
@@ -78,14 +82,30 @@ Resources:
     Properties:
       Description: KMS key for CodeBuild project encryption
       EnableKeyRotation: true
+      # Note on the wildcards below, which security scanners commonly flag:
+      #
+      # A key policy is attached to exactly one key, so 'Resource: *' means THIS key,
+      # not every key in the account. Referencing the key's own ARN from inside its
+      # KeyPolicy is a CloudFormation circular dependency, so there is no narrower value.
+      #
+      # 'arn:...:root' is the account principal, not the root user. It grants no
+      # principal access by itself; it is what allows IAM policies in this account to
+      # govern the key. Narrowing 'kms:*' here would break IAM-delegated administration
+      # of the key, including CloudFormation's ability to update or delete it. If you
+      # need tighter control in production, restrict which IAM principals may use the
+      # key through their identity policies rather than by editing this statement.
+      # See https://docs.aws.amazon.com/kms/latest/developerguide/key-policy-default.html
       KeyPolicy:
         Statement:
-          - Effect: Allow
+          - Sid: Enable IAM User Permissions
+            Effect: Allow
             Principal:
               AWS: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:root
             Action: kms:*
             Resource: '*'
-          - Effect: Allow
+          # Minimum set CodeBuild needs to encrypt build artifacts with this key.
+          - Sid: Allow CodeBuild Service
+            Effect: Allow
             Principal:
               Service: codebuild.amazonaws.com
             Action:
@@ -137,6 +157,9 @@ Resources:
           - Name: VITE_API_GATEWAY_URL
             Type: PLAINTEXT
             Value: !Ref EmailDistributionApiGatewayUrl
+          - Name: VITE_INSIGHTS_RUNTIME_ARN
+            Type: PLAINTEXT
+            Value: !Ref InsightsRuntimeArn
         ComputeType: BUILD_GENERAL1_SMALL
         Image: aws/codebuild/standard:7.0
         Type: LINUX_CONTAINER

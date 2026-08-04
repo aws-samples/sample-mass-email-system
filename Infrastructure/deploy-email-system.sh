@@ -52,6 +52,31 @@ while [[ $# -gt 0 ]]; do
     shift
     shift
     ;;
+    --ses-configuration-set)
+    SES_CONFIGURATION_SET="$2"
+    shift
+    shift
+    ;;
+    --token-generator-fn)
+    TOKEN_GENERATOR_FN="$2"
+    shift
+    shift
+    ;;
+    --allow-self-registration)
+    ALLOW_SELF_REGISTRATION="$2"
+    shift
+    shift
+    ;;
+    --insights-runtime-arn)
+    INSIGHTS_RUNTIME_ARN="$2"
+    shift
+    shift
+    ;;
+    --log-level)
+    LOG_LEVEL="$2"
+    shift
+    shift
+    ;;
     --rollback)
     ROLLBACK=true
     shift
@@ -213,7 +238,23 @@ if [ -z "$STACK_NAME" ]; then
   echo "  --api-gateway-stage <name>            API Gateway stage name (default: prod)"
   echo "  --api-gateway-endpoint-type <type>    REGIONAL or PRIVATE (default: REGIONAL)"
   echo "  --contact-list-name <name>            SES Contact List name (default: email-system-contacts)"
+  echo "  --allow-self-registration <bool>      Allow user self-registration (default: true)"
+  echo "  --log-level <level>                   Lambda log level: DEBUG, INFO, WARN, ERROR (default: WARN)"
   echo "  --rollback                            Delete all stacks (cleanup)"
+  echo ""
+  echo "Optional integrations with separately deployed solutions. These are not part of"
+  echo "this repository and are not required - omit them and the system deploys and runs"
+  echo "with the corresponding feature simply turned off:"
+  echo "  --ses-configuration-set <name>        SES Configuration Set for open/click/bounce"
+  echo "                                        event tracking. Requires a configuration set"
+  echo "                                        you have already created in SES."
+  echo "  --token-generator-fn <arn>            Token Generator Lambda ARN for tokenized"
+  echo "                                        Reply-To addresses. Requires a separately"
+  echo "                                        deployed reply-handling solution."
+  echo "  --insights-runtime-arn <arn>          AgentCore Runtime ARN backing the AI Sending"
+  echo "                                        Insights page. Requires a separately deployed"
+  echo "                                        SES analytics agent. Without it the page is"
+  echo "                                        hidden from the UI."
   exit 1
 fi
 
@@ -233,6 +274,14 @@ EMAIL_RATE_LIMIT=${EMAIL_RATE_LIMIT:-50}
 API_GATEWAY_STAGE=${API_GATEWAY_STAGE:-prod}
 API_GATEWAY_ENDPOINT_TYPE=${API_GATEWAY_ENDPOINT_TYPE:-REGIONAL}
 CONTACT_LIST_NAME=${CONTACT_LIST_NAME:-email-system-contacts}
+ALLOW_SELF_REGISTRATION=${ALLOW_SELF_REGISTRATION:-true}
+SES_CONFIGURATION_SET=${SES_CONFIGURATION_SET:-}
+TOKEN_GENERATOR_FN=${TOKEN_GENERATOR_FN:-}
+INSIGHTS_RUNTIME_ARN=${INSIGHTS_RUNTIME_ARN:-}
+LOG_LEVEL=${LOG_LEVEL:-WARN}
+# Days to keep per-campaign recipient/batch tracking items. Campaign summaries in the
+# campaign registry are kept indefinitely regardless. Set to 0 to never expire tracking data.
+TRACKING_DATA_RETENTION_DAYS=${TRACKING_DATA_RETENTION_DAYS:-400}
 
 # Determine environment
 IS_GOVCLOUD=false
@@ -259,17 +308,23 @@ fi
 
 echo ""
 echo "=========================================="
-echo "SES Mass Email System Deployment"
+echo "Mass Email System Deployment"
 echo "=========================================="
 echo "Region: $REGION"
 echo "GovCloud: $IS_GOVCLOUD"
 echo "Stack Name Prefix: $STACK_NAME"
 echo "Allowed Email Domain: $ALLOWED_EMAIL_DOMAIN"
+echo "Allow Self-Registration: $ALLOW_SELF_REGISTRATION"
 echo "Batch Size: $BATCH_SIZE"
 echo "Email Rate Limit: $EMAIL_RATE_LIMIT"
 echo "API Gateway Stage: $API_GATEWAY_STAGE"
 echo "API Gateway Endpoint Type: $API_GATEWAY_ENDPOINT_TYPE"
 echo "SES Contact List Name: $CONTACT_LIST_NAME"
+echo "SES Configuration Set: ${SES_CONFIGURATION_SET:-<not set>}"
+echo "Token Generator ARN: ${TOKEN_GENERATOR_FN:-<not set>}"
+echo "Insights Runtime ARN: ${INSIGHTS_RUNTIME_ARN:-<not set>}"
+echo "Lambda Log Level: $LOG_LEVEL"
+echo "Tracking Data Retention: ${TRACKING_DATA_RETENTION_DAYS} day(s)"
 echo ""
 echo "Stacks to deploy:"
 echo "  1. $FOUNDATION_STACK (KMS keys, logging bucket, code bucket)"
@@ -320,6 +375,7 @@ echo "Step 2/6: Deploying Cognito stack..."
 
 deploy_stack "$COGNITO_STACK" "CloudFormation/cognito.yaml" \
   "AllowedEmailDomain=$ALLOWED_EMAIL_DOMAIN" \
+  "AllowSelfRegistration=$ALLOW_SELF_REGISTRATION" \
   "LambdaKMSKeyArn=$LAMBDA_KMS_KEY_ARN" \
   "CloudWatchLogsKMSKeyArn=$CW_LOGS_KMS_KEY_ARN"
 
@@ -336,16 +392,23 @@ echo ""
 # ============================================================================
 echo "Step 3/6: Deploying Email stack..."
 
-deploy_stack "$EMAIL_STACK" "CloudFormation/email-stack.yaml" \
-  "BatchSize=$BATCH_SIZE" \
-  "EmailRateLimit=$EMAIL_RATE_LIMIT" \
-  "CognitoUserPoolId=$COGNITO_USER_POOL_ID" \
-  "ApiGatewayStageName=$API_GATEWAY_STAGE" \
-  "ApiGatewayEndpointType=$API_GATEWAY_ENDPOINT_TYPE" \
-  "ContactListName=$CONTACT_LIST_NAME" \
-  "LambdaKMSKeyArn=$LAMBDA_KMS_KEY_ARN" \
-  "CloudWatchLogsKMSKeyArn=$CW_LOGS_KMS_KEY_ARN" \
-  "UniqueSuffix=$UNIQUE_SUFFIX"
+EMAIL_STACK_PARAMS=(
+  "BatchSize=$BATCH_SIZE"
+  "EmailRateLimit=$EMAIL_RATE_LIMIT"
+  "CognitoUserPoolId=$COGNITO_USER_POOL_ID"
+  "ApiGatewayStageName=$API_GATEWAY_STAGE"
+  "ApiGatewayEndpointType=$API_GATEWAY_ENDPOINT_TYPE"
+  "ContactListName=$CONTACT_LIST_NAME"
+  "LambdaKMSKeyArn=$LAMBDA_KMS_KEY_ARN"
+  "CloudWatchLogsKMSKeyArn=$CW_LOGS_KMS_KEY_ARN"
+  "SESConfigurationSetName=$SES_CONFIGURATION_SET"
+  "TokenGeneratorFunctionArn=$TOKEN_GENERATOR_FN"
+  "InsightsRuntimeArn=$INSIGHTS_RUNTIME_ARN"
+  "LogLevel=$LOG_LEVEL"
+  "TrackingDataRetentionDays=$TRACKING_DATA_RETENTION_DAYS"
+)
+
+deploy_stack "$EMAIL_STACK" "CloudFormation/email-stack.yaml" "${EMAIL_STACK_PARAMS[@]}"
 
 ACCESS_LOGS_BUCKET=$(get_stack_output "$EMAIL_STACK" "AccessLogsBucket")
 EMAIL_API_URL=$(get_stack_output "$EMAIL_STACK" "EmailDistributionApiGatewayUrl")
@@ -365,7 +428,33 @@ echo "Step 4/6: Deploying CICD stack..."
 # Package and upload React application to the foundation-managed code bucket
 echo "Packaging React application..."
 cd ../WebApp
-zip -r ../reactapplication.zip public src package.json package-lock.json index.html vite.config.js
+# zip ADDS to an existing archive rather than replacing it, so a stale artifact
+# from an interrupted run would silently ship alongside the current sources.
+rm -f ../reactapplication.zip
+# .git is deliberately excluded from the artifact (below), so CodeBuild cannot
+# derive the commit itself. Bake the build metadata in here instead - vite.config.js
+# picks these up via loadEnv() and injects them into the UI footer.
+GIT_COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+if [ "$GIT_COMMIT" != "unknown" ] && ! git diff --quiet HEAD 2>/dev/null; then
+  GIT_COMMIT="${GIT_COMMIT}-dirty"
+fi
+cat > .env.production <<EOF
+VITE_APP_VERSION=$(node -p "require('./package.json').version")
+VITE_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+VITE_GIT_COMMIT=$GIT_COMMIT
+EOF
+echo "  Build metadata: commit=$GIT_COMMIT"
+# The -x guards are defense in depth: node_modules and .git must never reach the
+# build, and package-lock.json is deliberately excluded so CodeBuild resolves
+# dependencies fresh instead of honouring a stale local pin.
+zip -r ../reactapplication.zip public src package.json index.html vite.config.js .env.production \
+  -x '*/node_modules/*' '*/.git/*' '*.zip' 'package-lock.json'
+rm -f .env.production
+# Refuse to upload an artifact that picked up anything it shouldn't have.
+if unzip -Z1 ../reactapplication.zip | grep -qE '(^|/)(node_modules|\.git)/'; then
+  echo "Error: reactapplication.zip contains node_modules or .git - refusing to upload." >&2
+  exit 1
+fi
 cd ../Infrastructure
 
 echo "Uploading React application to s3://$CODE_BUCKET/..."
@@ -378,6 +467,7 @@ deploy_stack "$CICD_STACK" "CloudFormation/cicd.yaml" \
   "CodeS3BucketName=$CODE_BUCKET" \
   "CognitoUserPoolId=$COGNITO_USER_POOL_ID" \
   "CognitoUserPoolClientId=$COGNITO_USER_POOL_CLIENT_ID" \
+  "InsightsRuntimeArn=$INSIGHTS_RUNTIME_ARN" \
   "UniqueSuffix=$UNIQUE_SUFFIX"
 
 UI_CODE_BUCKET=$(get_stack_output "$CICD_STACK" "UICodeS3Bucket")
@@ -433,15 +523,7 @@ fi
 echo "  Setting AllowedOrigin=$ALLOWED_ORIGIN"
 
 deploy_stack "$EMAIL_STACK" "CloudFormation/email-stack.yaml" \
-  "BatchSize=$BATCH_SIZE" \
-  "EmailRateLimit=$EMAIL_RATE_LIMIT" \
-  "CognitoUserPoolId=$COGNITO_USER_POOL_ID" \
-  "ApiGatewayStageName=$API_GATEWAY_STAGE" \
-  "ApiGatewayEndpointType=$API_GATEWAY_ENDPOINT_TYPE" \
-  "ContactListName=$CONTACT_LIST_NAME" \
-  "LambdaKMSKeyArn=$LAMBDA_KMS_KEY_ARN" \
-  "CloudWatchLogsKMSKeyArn=$CW_LOGS_KMS_KEY_ARN" \
-  "UniqueSuffix=$UNIQUE_SUFFIX" \
+  "${EMAIL_STACK_PARAMS[@]}" \
   "AllowedOrigin=$ALLOWED_ORIGIN"
 
 echo ""

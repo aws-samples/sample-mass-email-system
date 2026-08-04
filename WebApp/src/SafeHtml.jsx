@@ -11,6 +11,8 @@ function SafeHtml({ html, style, className }) {
 
   useEffect(() => {
     if (containerRef.current) {
+      // Content is DOMPurify-sanitized by sanitizeHtml() before assignment.
+      // nosemgrep: javascript.browser.security.insecure-innerhtml, javascript.browser.security.insecure-document-method
       containerRef.current.innerHTML = sanitizeHtml(html);
     }
   }, [html]);
