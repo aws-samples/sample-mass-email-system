@@ -19,10 +19,13 @@ never overwrite a row recorded live by the running system.
 Usage
 -----
     # Show what would be written, without writing anything (default)
-    ./backfill-campaign-registry.py --profile GovCloud --region us-gov-west-1
+    ./backfill-campaign-registry.py --region us-east-1
 
     # Actually write the rows
-    ./backfill-campaign-registry.py --profile GovCloud --region us-gov-west-1 --apply
+    ./backfill-campaign-registry.py --region us-east-1 --apply
+
+    # A non-default credentials profile, and GovCloud regions, both work
+    ./backfill-campaign-registry.py --profile my-profile --region us-gov-west-1 --apply
 
 Credentials need to be able to decrypt the CMKs of the earlier deployments that created
 the tracking tables. An administrator role normally can; the campaign list Lambda role
@@ -184,7 +187,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--profile', help='AWS profile name')
-    ap.add_argument('--region', required=True, help='AWS region, e.g. us-gov-west-1')
+    ap.add_argument('--region', required=True, help='AWS region, e.g. us-east-1')
     ap.add_argument('--registry-table',
                     help='Registry table to write. Defaults to the only discovered one.')
     ap.add_argument('--apply', action='store_true',
