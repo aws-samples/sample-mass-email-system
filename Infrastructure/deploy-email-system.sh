@@ -291,7 +291,14 @@ fi
 
 # Generate deterministic unique suffix from account ID
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-UNIQUE_SUFFIX=$(echo -n "${ACCOUNT_ID}" | shasum -a 256 | cut -c1-8)
+if command -v shasum &>/dev/null; then
+  UNIQUE_SUFFIX=$(echo -n "${ACCOUNT_ID}" | shasum -a 256 | cut -c1-8)
+elif command -v sha256sum &>/dev/null; then
+  UNIQUE_SUFFIX=$(echo -n "${ACCOUNT_ID}" | sha256sum | cut -c1-8)
+else
+  echo "ERROR: Neither shasum nor sha256sum found. Install coreutils."
+  exit 1
+fi
 
 # Derived stack names
 FOUNDATION_STACK="${STACK_NAME}-foundation"
