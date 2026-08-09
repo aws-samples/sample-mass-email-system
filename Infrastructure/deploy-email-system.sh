@@ -77,6 +77,11 @@ while [[ $# -gt 0 ]]; do
     shift
     shift
     ;;
+    --tracking-retention-days)
+    TRACKING_DATA_RETENTION_DAYS="$2"
+    shift
+    shift
+    ;;
     --rollback)
     ROLLBACK=true
     shift
@@ -283,6 +288,24 @@ LOG_LEVEL=${LOG_LEVEL:-WARN}
 # campaign registry are kept indefinitely regardless. Set to 0 to never expire tracking data.
 TRACKING_DATA_RETENTION_DAYS=${TRACKING_DATA_RETENTION_DAYS:-400}
 
+# Accept never/none/off/forever as friendlier spellings of 0. "0 days" reads like
+# "delete immediately" when it actually means the opposite: DynamoDB TTL is left
+# switched off and tracking items are kept forever.
+case "$(echo "$TRACKING_DATA_RETENTION_DAYS" | tr '[:upper:]' '[:lower:]')" in
+  never|none|off|forever)
+    TRACKING_DATA_RETENTION_DAYS=0
+    ;;
+esac
+
+# Validate here rather than letting CloudFormation reject it several stacks in.
+# Bounds match the TrackingDataRetentionDays parameter in email-stack.yaml.
+if ! [[ "$TRACKING_DATA_RETENTION_DAYS" =~ ^[0-9]+$ ]] || [ "$TRACKING_DATA_RETENTION_DAYS" -gt 3650 ]; then
+  echo "Error: --tracking-retention-days must be a whole number from 0 to 3650,"
+  echo "       or one of: never, none, off, forever (all meaning 'do not expire')."
+  echo "       Got: '$TRACKING_DATA_RETENTION_DAYS'"
+  exit 1
+fi
+
 # Determine environment
 IS_GOVCLOUD=false
 if [[ "$REGION" == *"us-gov"* ]]; then
@@ -331,7 +354,11 @@ echo "SES Configuration Set: ${SES_CONFIGURATION_SET:-<not set>}"
 echo "Token Generator ARN: ${TOKEN_GENERATOR_FN:-<not set>}"
 echo "Insights Runtime ARN: ${INSIGHTS_RUNTIME_ARN:-<not set>}"
 echo "Lambda Log Level: $LOG_LEVEL"
-echo "Tracking Data Retention: ${TRACKING_DATA_RETENTION_DAYS} day(s)"
+if [ "$TRACKING_DATA_RETENTION_DAYS" -eq 0 ]; then
+  echo "Tracking Data Retention: never expires (DynamoDB TTL left disabled)"
+else
+  echo "Tracking Data Retention: ${TRACKING_DATA_RETENTION_DAYS} day(s)"
+fi
 echo ""
 echo "Stacks to deploy:"
 echo "  1. $FOUNDATION_STACK (KMS keys, logging bucket, code bucket)"

@@ -105,6 +105,25 @@ fi
 read -p "SES contact list name [email-system-contacts]: " CONTACT_LIST_NAME
 CONTACT_LIST_NAME=${CONTACT_LIST_NAME:-email-system-contacts}
 
+# Tracking Data Retention
+echo ""
+echo "  Each campaign gets its own recipient and batch tracking tables. DynamoDB TTL"
+echo "  removes those per-recipient items after the number of days you set here."
+echo "  Campaign summaries in the campaign registry are kept indefinitely either way,"
+echo "  so Campaign Monitor history survives regardless of this setting."
+echo "  Enter 0 or 'never' to keep tracking data forever (TTL is left switched off)."
+read -p "Tracking data retention in days (0 or 'never' to keep forever) [400]: " TRACKING_DATA_RETENTION_DAYS
+TRACKING_DATA_RETENTION_DAYS=${TRACKING_DATA_RETENTION_DAYS:-400}
+case "$(echo "$TRACKING_DATA_RETENTION_DAYS" | tr '[:upper:]' '[:lower:]')" in
+  never|none|off|forever)
+    TRACKING_DATA_RETENTION_DAYS=0
+    ;;
+esac
+if ! [[ "$TRACKING_DATA_RETENTION_DAYS" =~ ^[0-9]+$ ]] || [ "$TRACKING_DATA_RETENTION_DAYS" -gt 3650 ]; then
+  echo "  Invalid value (expected 0-3650 or 'never'), defaulting to 400."
+  TRACKING_DATA_RETENTION_DAYS=400
+fi
+
 # --- Optional Integrations ---
 #
 # Everything below is optional and hooks this system up to solutions that are
@@ -162,6 +181,11 @@ echo "  Email Rate Limit:      $EMAIL_RATE_LIMIT/sec"
 echo "  API Gateway Stage:     $API_GATEWAY_STAGE"
 echo "  API Gateway Endpoint:  $API_GATEWAY_ENDPOINT_TYPE"
 echo "  SES Contact List:      $CONTACT_LIST_NAME"
+if [ "$TRACKING_DATA_RETENTION_DAYS" -eq 0 ]; then
+echo "  Tracking Retention:    never expires (TTL disabled)"
+else
+echo "  Tracking Retention:    $TRACKING_DATA_RETENTION_DAYS day(s)"
+fi
 if [ -n "$SES_CONFIGURATION_SET" ] || [ -n "$TOKEN_GENERATOR_FN" ] || [ -n "$INSIGHTS_RUNTIME_ARN" ]; then
 echo ""
 echo "  Optional integrations:"
@@ -202,6 +226,10 @@ API_GATEWAY_ENDPOINT_TYPE="$API_GATEWAY_ENDPOINT_TYPE"
 CONTACT_LIST_NAME="$CONTACT_LIST_NAME"
 ALLOW_SELF_REGISTRATION="$ALLOW_SELF_REGISTRATION"
 
+# Days before per-campaign recipient/batch tracking items expire via DynamoDB TTL.
+# 0 keeps them forever (TTL stays disabled). Campaign registry summaries are always kept.
+TRACKING_DATA_RETENTION_DAYS=$TRACKING_DATA_RETENTION_DAYS
+
 # Optional integrations with separately deployed solutions. Empty means the feature
 # is off; the system deploys and runs normally either way.
 SES_CONFIGURATION_SET="$SES_CONFIGURATION_SET"
@@ -217,6 +245,11 @@ echo "  Email Rate Limit: \$EMAIL_RATE_LIMIT"
 echo "  API Gateway Stage Name: \$API_GATEWAY_STAGE"
 echo "  API Gateway Endpoint Type: \$API_GATEWAY_ENDPOINT_TYPE"
 echo "  SES Contact List Name: \$CONTACT_LIST_NAME"
+if [ "\$TRACKING_DATA_RETENTION_DAYS" -eq 0 ]; then
+echo "  Tracking Retention:    never expires (TTL disabled)"
+else
+echo "  Tracking Retention:    \$TRACKING_DATA_RETENTION_DAYS day(s)"
+fi
 if [ -n "\$SES_CONFIGURATION_SET" ]; then
 echo "  SES Configuration Set: \$SES_CONFIGURATION_SET"
 fi
@@ -238,6 +271,7 @@ echo ""
   --api-gateway-stage "\$API_GATEWAY_STAGE" \\
   --api-gateway-endpoint-type "\$API_GATEWAY_ENDPOINT_TYPE" \\
   --contact-list-name "\$CONTACT_LIST_NAME" \\
+  --tracking-retention-days "\$TRACKING_DATA_RETENTION_DAYS" \\
   --ses-configuration-set "\$SES_CONFIGURATION_SET" \\
   --token-generator-fn "\$TOKEN_GENERATOR_FN" \\
   --insights-runtime-arn "\$INSIGHTS_RUNTIME_ARN"

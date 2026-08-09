@@ -229,13 +229,41 @@ cd Infrastructure
 | `--contact-list-name` | | `email-system-contacts` | SES contact list name |
 | `--allow-self-registration` | | `true` | Let users sign themselves up, or require an admin to create them |
 | `--log-level` | | `WARN` | Lambda log level: `DEBUG`, `INFO`, `WARN`, `ERROR`, `CRITICAL` |
+| `--tracking-retention-days` | | `400` | Days before per-campaign tracking items expire. `0` or `never` keeps them forever |
 | `--rollback` | | — | Delete all stacks instead of deploying |
 
 Three further parameters connect to [optional integrations](#-optional-integrations) and can be omitted.
 
 The script auto-detects GovCloud regions and adjusts accordingly.
 
-Per-campaign recipient and batch tracking items expire after 400 days by default, set via the email stack's `TrackingDataRetentionDays` parameter (`0` disables expiry). Campaign summaries in the campaign registry are kept indefinitely and are unaffected.
+### Tracking Data Retention
+
+Every campaign creates its own pair of DynamoDB tracking tables, one keyed by recipient and one by batch. Those per-recipient items carry an `ExpirationTime` attribute and the tables have [DynamoDB TTL](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/TimeToLive.html) enabled against it, so the items are removed automatically once they age out. **The default is 400 days.**
+
+Campaign summaries in the campaign registry are kept indefinitely and are never affected by this setting, so your Campaign Monitor history survives regardless. Retention applies only to the granular per-recipient and per-batch rows.
+
+Set it at deploy time:
+
+```bash
+# Keep tracking data for 90 days instead of 400
+./deploy-email-system.sh --stack-name email-system \
+  --allowed-email-domain yourdomain.com \
+  --tracking-retention-days 90
+```
+
+**To disable expiry entirely, pass `0` or `never`:**
+
+```bash
+./deploy-email-system.sh --stack-name email-system \
+  --allowed-email-domain yourdomain.com \
+  --tracking-retention-days never
+```
+
+With retention disabled, the deployment skips enabling TTL on the tracking tables and writes items without an `ExpirationTime` attribute, so nothing expires and the data is kept forever. `never`, `none`, `off`, and `forever` are all accepted as aliases for `0`, since "0 days" can otherwise read like "delete immediately."
+
+Accepted values are `0` through `3650` (10 years). The flag maps to the email stack's `TrackingDataRetentionDays` parameter, which you can also set directly on that stack, and `setup.sh` prompts for it when generating `my-deploy.sh`.
+
+Retention is applied at campaign creation, so changing it affects campaigns created afterwards. Tables that already exist keep the TTL setting and expiry timestamps they were created with. Note also that DynamoDB TTL deletion is best-effort background work, typically within a few days of the timestamp passing, so expired items can briefly remain visible to reads.
 
 ## 🔌 Optional Integrations
 
