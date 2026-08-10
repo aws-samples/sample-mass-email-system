@@ -328,6 +328,9 @@ Light and dark mode are toggled from the top navigation. The footer shows the ap
 ### Email Campaign
 ![Email Campaign](campaign.png)
 
+### Campaign Monitor
+![Campaign Monitor](monitor.png)
+
 ## 📊 Campaign Monitoring
 
 **Campaign Monitor** lists every campaign with its status, recipient count, and start and end times, refreshing every 30 seconds while open. Selecting a campaign opens a detail view that refreshes every 15 seconds and shows:
