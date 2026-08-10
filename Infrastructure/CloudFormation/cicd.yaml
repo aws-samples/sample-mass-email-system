@@ -138,7 +138,9 @@ Resources:
 
             post_build:
               commands:
-                - aws s3 sync build/ s3://${S3_BUCKET}/
+                # no-cache so a redeploy is picked up immediately. The build is a single
+                # inlined index.html, so a stale cached copy means stale application code.
+                - aws s3 sync build/ s3://${S3_BUCKET}/ --cache-control no-cache
 
       Environment:
         EnvironmentVariables:

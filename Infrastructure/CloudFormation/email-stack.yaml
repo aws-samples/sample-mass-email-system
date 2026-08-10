@@ -1,6 +1,40 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: 'Mass Email System for millions of recipients using Lambda, Step Functions, SQS, and SES'
 
+# =============================================================================
+# PERSONAL DATA AND COMPLIANCE
+#
+# This stack processes personal data and sends bulk commercial email. It stores
+# recipient email addresses, names and topic subscriptions in the recipient list
+# tables and the recipients S3 bucket, and per-recipient delivery, bounce,
+# complaint, open and click records in the per-campaign tracking tables.
+#
+# Under the AWS shared responsibility model AWS secures the infrastructure; how
+# this data is collected, used, retained and deleted is the deployer's
+# responsibility. Deploying this stack does not by itself make your sending
+# compliant with CAN-SPAM, GDPR/ePrivacy, UK GDPR/PECR, CASL, the Australian
+# Spam Act, or any sector rules that apply to your content. Establish a lawful
+# basis before sending, honour opt-outs promptly, keep sender identification
+# accurate, and be able to service data subject requests across every store
+# listed above.
+#
+# Retention is controlled by the TrackingDataRetentionDays parameter below,
+# which sets the DynamoDB TTL on per-recipient tracking items. The default is
+# 400 days and 0 disables expiry entirely, keeping the data indefinitely - set
+# it to match your retention policy rather than accepting the default. Note that
+# campaign summaries in the campaign registry are deliberately kept indefinitely
+# and are NOT covered by that TTL, so an erasure request or a retention review
+# has to account for the registry separately.
+#
+# Unsubscribe handling depends on ContactListName and TopicName being set: the
+# sender lambdas attach SES ListManagementOptions, and templates must carry the
+# {{amazonSESUnsubscribeUrl}} placeholder for one-click unsubscribe to work.
+# Templates missing that placeholder are logged as warnings at send time.
+#
+# See https://aws.amazon.com/compliance/ and
+# https://docs.aws.amazon.com/ses/latest/dg/sending-policies.html
+# =============================================================================
+
 Parameters:    
   BatchSize:
     Type: Number
@@ -2533,10 +2567,23 @@ Resources:
                           logger.info("Listing all templates")
                           
                           try:
-                              response = sesv2_client.list_email_templates()
+                              # SESv2 pages this response (10 per page by default), so a
+                              # single call silently drops every template past the first
+                              # page. Walk NextToken so the full list is returned.
+                              all_templates = []
+                              next_token = None
+                              while True:
+                                  page_kwargs = {'PageSize': 100}
+                                  if next_token:
+                                      page_kwargs['NextToken'] = next_token
+                                  response = sesv2_client.list_email_templates(**page_kwargs)
+                                  all_templates.extend(response.get('TemplatesMetadata', []))
+                                  next_token = response.get('NextToken')
+                                  if not next_token:
+                                      break
                               templates_metadata = []
                               
-                              for template in response.get('TemplatesMetadata', []):
+                              for template in all_templates:
                                   templates_metadata.append({
                                       'Name': template['TemplateName'],
                                       'CreatedTimestamp': template.get('CreatedTimestamp', '').isoformat() if template.get('CreatedTimestamp') else None

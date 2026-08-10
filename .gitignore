@@ -1,5 +1,5 @@
 # Dependencies
-/node_modules
+node_modules/
 /.pnp
 .pnp.js
 # The lockfile is not committed. CodeBuild installs with `npm install`, and
@@ -11,9 +11,15 @@ package-lock.json
 /coverage
 
 # Production
-/build
-/dist
+build/
+dist/
 *.zip
+__pycache__/
+
+# Recipient lists may contain real email addresses. The sample-templates
+# fixtures are the only CSVs that belong in the repo.
+*.csv
+!sample-templates/*.csv
 
 # Environment variables
 .env*

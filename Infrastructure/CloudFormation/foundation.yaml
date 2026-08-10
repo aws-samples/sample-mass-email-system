@@ -18,6 +18,22 @@ Resources:
     Properties:
       Description: KMS key for Lambda environment variable encryption
       EnableKeyRotation: true
+      # Note on the wildcards below, which security scanners commonly flag:
+      #
+      # A key policy is attached to exactly one key, so 'Resource: *' means THIS key,
+      # not every key in the account. Referencing the key's own ARN from inside its
+      # KeyPolicy is a CloudFormation circular dependency, so there is no narrower value.
+      #
+      # 'arn:...:root' is the account principal, not the root user. It grants no
+      # principal access by itself; it is what allows IAM policies in this account to
+      # govern the key. Narrowing 'kms:*' here would break IAM-delegated administration
+      # of the key, including CloudFormation's ability to update or delete it. If you
+      # need tighter control in production, restrict which IAM principals may use the
+      # key through their identity policies rather than by editing this statement.
+      #
+      # Do not copy 'kms:*' into an identity policy for an application principal. Grant
+      # those only the actions they need, such as kms:Decrypt and kms:GenerateDataKey.
+      # See https://docs.aws.amazon.com/kms/latest/developerguide/key-policy-default.html
       KeyPolicy:
         Version: '2012-10-17'
         Statement:
@@ -39,6 +55,23 @@ Resources:
     Properties:
       Description: KMS key for CloudWatch Logs encryption
       EnableKeyRotation: true
+      # Note on the wildcards below, which security scanners commonly flag:
+      #
+      # A key policy is attached to exactly one key, so 'Resource: *' means THIS key,
+      # not every key in the account. Referencing the key's own ARN from inside its
+      # KeyPolicy is a CloudFormation circular dependency, so there is no narrower value.
+      #
+      # 'arn:...:root' is the account principal, not the root user. It grants no
+      # principal access by itself; it is what allows IAM policies in this account to
+      # govern the key. Narrowing 'kms:*' here would break IAM-delegated administration
+      # of the key, including CloudFormation's ability to update or delete it. If you
+      # need tighter control in production, restrict which IAM principals may use the
+      # key through their identity policies rather than by editing this statement.
+      #
+      # Contrast the 'Allow CloudWatch Logs' statement below, which grants the log
+      # service only the specific actions it needs. That is the pattern to copy for
+      # application principals; do not copy 'kms:*' into an identity policy.
+      # See https://docs.aws.amazon.com/kms/latest/developerguide/key-policy-default.html
       KeyPolicy:
         Version: '2012-10-17'
         Statement:
