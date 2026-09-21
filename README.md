@@ -442,6 +442,8 @@ Do not delete stacks manually in the CloudFormation console — S3 buckets with 
 
 **Open and click counts stay at zero**: These come from SES event tracking, which needs `--ses-configuration-set`. Send, failure, and pending counts do not depend on it.
 
+**A campaign reports failures citing "variables this system cannot populate"**: The sender validates each SES template before sending. For a templated send it can only populate `{{firstName}}`, `{{lastName}}`, `{{emailId}}`, and `{{amazonSESUnsubscribeUrl}}`. If a template references any other placeholder (for example snake_case `{{first_name}}` or fields like `{{plan}}`), Amazon SES would fail to render it — so the sender fails those recipients up front with a clear reason instead of issuing sends that silently never arrive. This usually means the template was authored for a different system; recreate it using only the supported variables.
+
 **Campaigns show as ARCHIVED with no recipient count**: They ran before the campaign registry existed, or their Step Functions history has expired. See [Campaign Monitoring](#-campaign-monitoring) for the backfill script.
 
 **Lambda logs are nearly empty**: Log level defaults to `WARN`. Redeploy with `--log-level INFO` or `DEBUG` while troubleshooting.
